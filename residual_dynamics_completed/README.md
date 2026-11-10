@@ -10,6 +10,7 @@ MLP 为 Multilayer Perceptron。上述是显示名称更新；CSV、checkpoint �
 
 ## 交付入口
 
+- [Training-objective ablation](ablation/README.md)：Structured/MLP 四种损失配置、三个 seed 的独立实验；22 次新训练与两个历史 Full 结果在新目录汇总，不替换下列六模型结果。
 - [最终实验报告](docs/experiment_report.md)：全部模型配置、训练结果、H=30/60 和逐轨迹类型对比、局限。
 - [设计与固定协议](docs/protocol.md)：模型公式、损失、窗口和命令队列定义。
 - [验收记录](results/acceptance.json)：重算、数值检查和 Structured 重训复现。

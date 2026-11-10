@@ -1,0 +1,13 @@
+{
+  "kind": "reused_existing_full",
+  "source": "/home/wenminggong/projects/human_robot_collaborative_transportation/aerial_balance_bench/residual_dynamics_completed/runs/structured_seed7_7cb86219b8f4",
+  "copied_hashes": {
+    "best.pt": "e0caec07ee0d1398b07dc6b09764e5cf412e34e3ddc43b75e42f215ac31ba1f8",
+    "last.pt": "9ea5099184ba6755f062af1912b8dbe4791680b5b5ad39162f031955435d5dbf",
+    "summary.json": "6ea984097f26627c00feb8c1414cdba7404dc68980b51d78954868cd6356c269",
+    "history.json": "f49542fa6390a16bb335ca71aa0f4996665d066bb9dca17d5e1624593587944f",
+    "config.json": "c2773aaddd8a9fd36924f86b53bd19c3a2854aa8856bfb2d6434c3164009adb8",
+    "validation_windows.json": "ad3e4a1b5fca21618fd0656ccd79041e1843a905075769c7878d452d6e5ae765"
+  },
+  "initialization_sha256_reconstructed": "49708cecbff7dfe4d6e2991245cf8b7656792a2d0ebf82e2ef626af46aebc435"
+}

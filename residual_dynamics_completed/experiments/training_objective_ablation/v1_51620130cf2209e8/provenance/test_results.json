@@ -1,0 +1,20 @@
+{
+  "command": "conda run --no-capture-output -n isaac-sim python -m unittest discover -s residual_dynamics_completed/tests -v",
+  "tests_run": 12,
+  "elapsed_s": 11.357,
+  "passed": true,
+  "coverage": [
+    "legacy data/model contracts",
+    "loss values and gradients: two models, four variants, both stage weights",
+    "exact epoch/stage-boundary resume: two models x four variants",
+    "legacy/new Full training histories and weights",
+    "historical Full prediction regression",
+    "initialization equality, completed-run idempotence, checkpoint hash guard",
+    "sample SD and paired differences"
+  ],
+  "test_sources": {
+    "tests/test_contracts.py": "debd0c058d7d5dfd475ba6b7d129aab49f477e4ad9106039b9d263190fc69b47",
+    "tests/test_resume.py": "67c40d325bd5b5db9e0ce18c50e99430fbf2ed6577f7c8e26552ec33547c5cd3",
+    "tests/test_ablation.py": "eb0fc61f46820c8b2a8c77419d6692b4f1ce67fdcad8dce7b7fb6bb239105cd6"
+  }
+}

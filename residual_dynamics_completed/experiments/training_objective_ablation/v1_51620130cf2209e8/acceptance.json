@@ -1,0 +1,19 @@
+{
+  "accepted": true,
+  "rtol": 1e-10,
+  "atol": 1e-12,
+  "tasks": 24,
+  "reused": 2,
+  "trained": 22,
+  "windows": 2028,
+  "historical_artifacts_unchanged": true,
+  "full_seed7_regression": {
+    "structured": {
+      "max_prediction_abs_difference": 0.0
+    },
+    "mlp": {
+      "max_prediction_abs_difference": 0.0
+    }
+  },
+  "verification": "predictions -> window errors -> grouped metrics -> seed sample SD and paired differences"
+}

@@ -1,0 +1,14 @@
+{
+  "train": {
+    "count": 136964,
+    "hash": "217ac94e4b40937454dea8cfe322e4b7ecd7c409fef86c99228c7b645f078ca3"
+  },
+  "validation": {
+    "count": 512,
+    "hash": "c3635c3b17298c109b1d1e82c25ef7a267c42ec6bd42196ccc5ac8f7e8b10830"
+  },
+  "test": {
+    "count": 2028,
+    "hash": "839102797ff97b2a33890294120456b5332290b59737f16b8a8cad4eda9b1d1e"
+  }
+}

@@ -1,0 +1,170 @@
+[
+  {
+    "model": "structured",
+    "variant": "full",
+    "seed": 7,
+    "status": "reused_existing_full",
+    "run": "runs/structured/full/seed_7"
+  },
+  {
+    "model": "structured",
+    "variant": "full",
+    "seed": 17,
+    "status": "completed",
+    "run": "runs/structured/full/seed_17"
+  },
+  {
+    "model": "structured",
+    "variant": "full",
+    "seed": 27,
+    "status": "completed",
+    "run": "runs/structured/full/seed_27"
+  },
+  {
+    "model": "mlp",
+    "variant": "full",
+    "seed": 7,
+    "status": "reused_existing_full",
+    "run": "runs/mlp/full/seed_7"
+  },
+  {
+    "model": "mlp",
+    "variant": "full",
+    "seed": 17,
+    "status": "completed",
+    "run": "runs/mlp/full/seed_17"
+  },
+  {
+    "model": "mlp",
+    "variant": "full",
+    "seed": 27,
+    "status": "completed",
+    "run": "runs/mlp/full/seed_27"
+  },
+  {
+    "model": "structured",
+    "variant": "without_rollout",
+    "seed": 7,
+    "status": "completed",
+    "run": "runs/structured/without_rollout/seed_7"
+  },
+  {
+    "model": "structured",
+    "variant": "without_rollout",
+    "seed": 17,
+    "status": "completed",
+    "run": "runs/structured/without_rollout/seed_17"
+  },
+  {
+    "model": "structured",
+    "variant": "without_rollout",
+    "seed": 27,
+    "status": "completed",
+    "run": "runs/structured/without_rollout/seed_27"
+  },
+  {
+    "model": "mlp",
+    "variant": "without_rollout",
+    "seed": 7,
+    "status": "completed",
+    "run": "runs/mlp/without_rollout/seed_7"
+  },
+  {
+    "model": "mlp",
+    "variant": "without_rollout",
+    "seed": 17,
+    "status": "completed",
+    "run": "runs/mlp/without_rollout/seed_17"
+  },
+  {
+    "model": "mlp",
+    "variant": "without_rollout",
+    "seed": 27,
+    "status": "completed",
+    "run": "runs/mlp/without_rollout/seed_27"
+  },
+  {
+    "model": "structured",
+    "variant": "without_integral",
+    "seed": 7,
+    "status": "completed",
+    "run": "runs/structured/without_integral/seed_7"
+  },
+  {
+    "model": "structured",
+    "variant": "without_integral",
+    "seed": 17,
+    "status": "completed",
+    "run": "runs/structured/without_integral/seed_17"
+  },
+  {
+    "model": "structured",
+    "variant": "without_integral",
+    "seed": 27,
+    "status": "completed",
+    "run": "runs/structured/without_integral/seed_27"
+  },
+  {
+    "model": "mlp",
+    "variant": "without_integral",
+    "seed": 7,
+    "status": "completed",
+    "run": "runs/mlp/without_integral/seed_7"
+  },
+  {
+    "model": "mlp",
+    "variant": "without_integral",
+    "seed": 17,
+    "status": "completed",
+    "run": "runs/mlp/without_integral/seed_17"
+  },
+  {
+    "model": "mlp",
+    "variant": "without_integral",
+    "seed": 27,
+    "status": "completed",
+    "run": "runs/mlp/without_integral/seed_27"
+  },
+  {
+    "model": "structured",
+    "variant": "without_integral_and_rollout",
+    "seed": 7,
+    "status": "completed",
+    "run": "runs/structured/without_integral_and_rollout/seed_7"
+  },
+  {
+    "model": "structured",
+    "variant": "without_integral_and_rollout",
+    "seed": 17,
+    "status": "completed",
+    "run": "runs/structured/without_integral_and_rollout/seed_17"
+  },
+  {
+    "model": "structured",
+    "variant": "without_integral_and_rollout",
+    "seed": 27,
+    "status": "completed",
+    "run": "runs/structured/without_integral_and_rollout/seed_27"
+  },
+  {
+    "model": "mlp",
+    "variant": "without_integral_and_rollout",
+    "seed": 7,
+    "status": "completed",
+    "run": "runs/mlp/without_integral_and_rollout/seed_7"
+  },
+  {
+    "model": "mlp",
+    "variant": "without_integral_and_rollout",
+    "seed": 17,
+    "status": "completed",
+    "run": "runs/mlp/without_integral_and_rollout/seed_17"
+  },
+  {
+    "model": "mlp",
+    "variant": "without_integral_and_rollout",
+    "seed": 27,
+    "status": "completed",
+    "run": "runs/mlp/without_integral_and_rollout/seed_27"
+  }
+]
