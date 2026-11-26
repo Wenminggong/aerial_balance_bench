@@ -151,6 +151,8 @@ class RobustnessManagerCfg:
     human_vel_ti: float = 1000.0
     human_vel_td: float = 0.0
     human_vel_max_acc: float = 0.5
+    # Zero preserves the legacy unbounded-speed model. Positive values also limit the human joint in PhysX.
+    human_vel_max_speed: float = 0.0
     human_pos_k_base: float = 3.0
     human_pos_deadzone: float = 0.05
     human_pos_corr_max: float = 1.0
@@ -819,6 +821,13 @@ class RobustnessManager:
         return min_value, max_value
 
     def _reset_external_disturbance(self, env, env_ids: torch.Tensor):
+        speed_limit = float(self.cfg.human_vel_max_speed)
+        if speed_limit > 0:
+            env.drone_rope_plank.write_joint_velocity_limit_to_sim(
+                torch.full((env_ids.numel(), len(env.slider_holder_joint_ids)), speed_limit,
+                           device=self.device, dtype=torch.float32),
+                joint_ids=env.slider_holder_joint_ids, env_ids=env_ids,
+            )
         self.human_behavior.reset(
             env_ids, env.drone_rope_plank.data.default_joint_pos[:, env.slider_holder_joint_ids]
         )

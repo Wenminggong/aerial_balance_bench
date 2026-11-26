@@ -1,0 +1,85 @@
+# simulation_02 human profiles with bounded speed and stronger recentering for online control.
+weak:
+  human_behavior_type: cooperative
+  human_ou_enabled: true
+  human_vel_max_acc: 0.5
+  human_vel_max_speed: 1.0
+  human_pos_corr_max: 2.0
+  human_pos_feedback_sample: false
+  human_pos_k_base: 3.0
+  human_pos_deadzone: 0.2
+  external_disturbance_ou_mu: 0.0
+  external_disturbance_ou_theta_range:
+  - 0.5
+  - 1.0
+  external_disturbance_ou_sigma_range:
+  - 0.01
+  - 0.05
+  external_disturbance_ou_clip: 0.03
+  human_angle_kp_min: 0.2
+  human_angle_kp_max: 0.3
+  human_angle_ti_min: 1.0
+  human_angle_ti_max: 1.667
+  human_angle_td_min: 0.6
+  human_angle_td_max: 0.7
+  human_vel_kp_min: 2.0
+  human_vel_kp_max: 3.0
+  human_vel_ti: 1000.0
+  human_vel_td: 0.0
+  human_angle_max_theta_change_deg: 0.1
+middle:
+  human_behavior_type: cooperative
+  human_ou_enabled: true
+  human_vel_max_acc: 0.5
+  human_vel_max_speed: 1.0
+  human_pos_corr_max: 2.0
+  human_pos_feedback_sample: false
+  human_pos_k_base: 3.0
+  human_pos_deadzone: 0.2
+  external_disturbance_ou_mu: 0.0
+  external_disturbance_ou_theta_range:
+  - 0.5
+  - 1.0
+  external_disturbance_ou_sigma_range:
+  - 0.01
+  - 0.05
+  external_disturbance_ou_clip: 0.03
+  human_angle_kp_min: 0.3
+  human_angle_kp_max: 0.4
+  human_angle_ti_min: 1.667
+  human_angle_ti_max: 2.333
+  human_angle_td_min: 0.7
+  human_angle_td_max: 0.8
+  human_vel_kp_min: 3.0
+  human_vel_kp_max: 4.0
+  human_vel_ti: 1000.0
+  human_vel_td: 0.0
+  human_angle_max_theta_change_deg: 0.1
+strong:
+  human_behavior_type: cooperative
+  human_ou_enabled: true
+  human_vel_max_acc: 0.5
+  human_vel_max_speed: 1.0
+  human_pos_corr_max: 2.0
+  human_pos_feedback_sample: false
+  human_pos_k_base: 3.0
+  human_pos_deadzone: 0.2
+  external_disturbance_ou_mu: 0.0
+  external_disturbance_ou_theta_range:
+  - 0.5
+  - 1.0
+  external_disturbance_ou_sigma_range:
+  - 0.01
+  - 0.05
+  external_disturbance_ou_clip: 0.03
+  human_angle_kp_min: 0.4
+  human_angle_kp_max: 0.5
+  human_angle_ti_min: 2.333
+  human_angle_ti_max: 3.0
+  human_angle_td_min: 0.8
+  human_angle_td_max: 0.9
+  human_vel_kp_min: 4.0
+  human_vel_kp_max: 5.0
+  human_vel_ti: 1000.0
+  human_vel_td: 0.0
+  human_angle_max_theta_change_deg: 0.1

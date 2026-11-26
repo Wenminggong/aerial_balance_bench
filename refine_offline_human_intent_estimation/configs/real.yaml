@@ -1,0 +1,68 @@
+seed: 2026
+inner_seed: 2028
+bootstrap_seed: 2027
+bootstrap_samples: 2000
+workers: 16
+sample_rate_hz: 60.0
+max_gap_seconds: 0.1
+max_timestamp_deviation_seconds: 0.005
+window_seconds:
+- 0.25
+- 0.5
+- 1.0
+- 2.0
+- 3.0
+- 5.0
+ridge_alphas:
+- 0.001
+- 0.01
+- 0.1
+- 1.0
+- 10.0
+- 100.0
+increment_seconds:
+- 0.1
+- 0.2
+- 0.5
+smoothing_seconds:
+- 0.1
+- 0.2
+- 0.4
+max_rates:
+- 0.1
+- 0.2
+- 0.4
+output_guard:
+  enabled: true
+  denominator_enter: 0.04
+  denominator_exit: 0.02
+  confirmation_seconds: 0.1
+  warmup_seconds: 0.25
+  smoothing_seconds: 0.4
+  max_rate: 0.4
+delay_seconds: 0.0
+response_seconds: 0.3
+point_estimate: median
+prior_kp_scale: 0.3
+prior_kv_scale: 1.0
+prior_multipliers:
+- 1.0
+- 0.5
+- 2.0
+noise_multipliers:
+- 2.0
+- 1.0
+- 4.0
+noise_floor: 0.0001
+quadrature:
+  relative_tolerance: 1.0e-08
+  absolute_tolerance: 1.0e-10
+  quantile_tolerance: 1.0e-07
+  initial_panels: 16
+  max_panels: 256
+smoke_seconds: 1.0
+smoke_simulation_trials: 4
+suite: real
+datasets:
+  zero_action: logs/real_world/acados_nmpc_cpp/human_collaboration/zero_action
+  zero_action_mj: logs/real_world/acados_nmpc_cpp/human_collaboration/zero_action_mj

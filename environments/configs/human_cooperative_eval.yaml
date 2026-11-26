@@ -1,19 +1,20 @@
-# Short human-endpoint smoke run; usable by zero-action or as CPID --env_config.
-task_name: target_position
+# Cooperative human evaluation with a constant unified-tracking reference.
+task_name: unified_tracking
 interface_name: velocity
 env:
-  seed: 2025
-  num_envs: 2
-  episode_length_s: 2.0
+  seed: 2026
+  num_envs: 50
+  episode_length_s: 20.0
   device: cuda:0
-target_position_task:
-  random_goal: false
-  fixed_goal_position: 0.35
-  ball_position_min: 0.25
-  ball_position_max: 0.45
-  min_initial_goal_distance: 0.05
+unified_tracking_task:
+  trajectory_types: [constant]
+  trajectory_type_weights: [1.0]
+  constant_goal_range: [0.35, 0.35]
+  constant_initialization_mode: independent_uniform
+  initial_ball_position_range: [0.10, 0.60]
+  min_initial_reference_distance: 0.05
 velocity_interface:
-  max_acc: 0.5
+  max_acc: 5.0
   max_velocity: 0.0
 robustness:
   enabled: true
@@ -21,17 +22,31 @@ robustness:
   human_behavior_type: cooperative
   human_ou_enabled: true
   human_vel_max_acc: 0.5
-  human_pos_feedback_sample: true
+  human_pos_feedback_sample: false
   external_disturbance_ou_mu: 0.0
-  external_disturbance_ou_theta_range: [0.1, 0.3]
+  external_disturbance_ou_theta_range: [0.5, 1.0]
   external_disturbance_ou_sigma_range: [0.01, 0.05]
-  external_disturbance_ou_clip: 0.05
-target_position_evaluator:
-  episode_length_s: 2.0
-  num_eval_episodes: 2
+  external_disturbance_ou_clip: 0.03
+  # 外环：球位置误差 -> 目标梁角
+  human_angle_kp_min: 0.2
+  human_angle_kp_max: 0.5
+  human_angle_ti_min: 1.0   # 积分时间，单位 s
+  human_angle_ti_max: 3.0
+  human_angle_td_min: 0.6  # 微分时间，单位 s
+  human_angle_td_max: 0.9
+  # 内环：梁角误差 -> 人端速度
+  human_vel_kp_min: 2.0
+  human_vel_kp_max: 5.0
+  # 以下参数目前只能指定固定值，不支持区间采样
+  human_vel_ti: 1000.0
+  human_vel_td: 0.0
+  human_angle_max_theta_change_deg: 0.1
+unified_tracking_evaluator:
+  episode_length_s: 20.0
+  num_eval_episodes: 50
 runner:
-  target_episodes: 2
-  max_steps: 121
+  target_episodes: 50
+  max_steps: null
   render: false
   save_rollout: true
 logging:

@@ -485,6 +485,7 @@ class AerialBalanceEnv(DirectRLEnv):
         return -self.drone_rope_plank.data.joint_pos[:, self.holder_plank_joint_ids[0]]
 
     def _compute_ball_position(self, theta: torch.Tensor) -> torch.Tensor:
+        """Project the ball center onto the beam axis, increasing toward the human."""
         ball_pos = self.ball.data.root_pos_w - self.scene.env_origins
         holder_pos = self.drone_rope_plank.data.body_pos_w[:, self.holder_body_ids[0]] - self.scene.env_origins
 
@@ -493,9 +494,9 @@ class AerialBalanceEnv(DirectRLEnv):
         ball_position = (
             self.cfg.plank_length
             + self.cfg.r_holder
-            - (rel_x / torch.cos(theta))
+            - rel_x * torch.cos(theta)
+            + rel_z * torch.sin(theta)
             - self.cfg.plank_slide_length
-            + (rel_z - torch.tan(theta) * rel_x) * torch.sin(theta)
             - self.cfg.beam_block_offset
         )
         return ball_position
@@ -563,6 +564,15 @@ class AerialBalanceEnv(DirectRLEnv):
         pg, vg = self.task.get_reference(self.episode_length_buf)
         extras = {
             "pb": self.pb,
+            "vb": self.vb,
+            "theta": self.theta,
+            "omega": self.omega,
+            "termination_theta": torch.abs(self.theta) > self.cfg.max_theta,
+            "termination_ball": (self.pb < self.cfg.beam_position_min) | (self.pb > self.cfg.beam_position_max),
+            "termination_task": self.task.compute_task_dones(self._state_dict()),
+            "drz": self.drz,
+            "vrz": self.vrz,
+            "arz": self.arz,
             "pg": pg,
             "vg": vg,
             "command_z": command["command_z"],

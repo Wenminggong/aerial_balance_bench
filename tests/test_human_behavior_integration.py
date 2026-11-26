@@ -21,7 +21,7 @@ from environments.robustness.robustness_manager import RobustnessManager
 ROOT = Path(__file__).resolve().parents[1]
 RUNNERS = (
     "zero_action_policy_eval", "cpid_policy_eval", "nmpc_policy_eval", "rl_policy_eval",
-    "cpid_unified_tracking_eval", "acados_nmpc_unified_eval", "nffb_policy_eval",
+    "cpid_unified_tracking_eval", "acados_nmpc_unified_eval", "nffb_policy_eval", "random_policy_eval",
 )
 
 
@@ -47,21 +47,39 @@ class FakeArticulation:
         assert joint_ids == [0]
         self.target[slice(None) if env_ids is None else env_ids] = target
 
+    def write_joint_velocity_limit_to_sim(self, limits, joint_ids, env_ids=None):
+        self.written_velocity_limits = (limits.clone(), joint_ids, env_ids.clone())
+
 
 def fake_env(mode="cooperative", enabled=True, interface="velocity"):
     env = SimpleNamespace(
         num_envs=2, device="cpu", cfg=SimpleNamespace(decimation=3, interface_name=interface,
-                                                      task_name="target_position", sim=SimpleNamespace(render_interval=3)),
+                                                      task_name="target_position", sim=SimpleNamespace(render_interval=3),
+                                                      max_theta=np.deg2rad(50), beam_position_min=0., beam_position_max=.7),
         step_dt=0.03, physics_dt=0.01, pb=torch.tensor([0.45, 0.25]), theta=torch.zeros(2),
+        vb=torch.zeros(2), omega=torch.zeros(2),
+        drz=torch.zeros(2), vrz=torch.zeros(2), arz=torch.zeros(2),
         episode_length_buf=torch.zeros(2, dtype=torch.long), slider_holder_joint_ids=[0],
         drone_rope_plank=FakeArticulation(2), control_interface=FakeVelocityInterface(2),
     )
-    env.task = SimpleNamespace(get_reference=lambda step: (torch.full((2,), 0.35) + step * 0.001, torch.zeros(2)))
+    env.task = SimpleNamespace(get_reference=lambda step: (torch.full((2,), 0.35) + step * 0.001, torch.zeros(2)),
+                               compute_task_dones=lambda state: torch.zeros(2, dtype=torch.bool))
     env.robustness = RobustnessManager(make_cfg(enabled=enabled, external_disturbance_enabled=True,
                                                human_behavior_type=mode, human_ou_enabled=False), 2, "cpu")
     env.robustness._reset_external_disturbance(env, torch.arange(2))
     env.robustness.after_state_reset(env, torch.arange(2))
     return env
+
+
+def test_human_speed_limit_is_written_to_only_the_reset_physx_joints():
+    env = fake_env()
+    env.robustness.cfg.human_vel_max_speed = 1.
+    ids = torch.tensor([1])
+    env.robustness._reset_external_disturbance(env, ids)
+    limits, joints, written_ids = env.drone_rope_plank.written_velocity_limits
+    torch.testing.assert_close(limits, torch.ones(1, 1))
+    assert joints == [0]
+    torch.testing.assert_close(written_ids, ids)
 
 
 @pytest.mark.parametrize("interface", ["thrust", "velocity", "position"])
@@ -114,12 +132,16 @@ def test_real_environment_step_snapshots_terminal_values_before_partial_autorese
         env.drone_rope_plank.data.joint_vel[:] = 0.42
         env.drone_rope_plank.data.joint_pos[:] = 0.07
         env.drone_rope_plank.data.joint_acc[:] = len(submitted)
+        env.drz[:] = 0.02
+        env.vrz[:] = 0.04
+        env.arz[:] = 0.3
 
     env.sim = SimpleNamespace(step=physics_step, has_gui=lambda: False, has_rtx_sensors=lambda: False)
 
     def reset_selected(ids):
         env.drone_rope_plank.data.joint_vel[ids] = 0
         env.drone_rope_plank.data.joint_pos[ids] = 0
+        env.drz[ids] = env.vrz[ids] = env.arz[ids] = 0
         env.robustness._reset_external_disturbance(env, ids)
         env.robustness.after_state_reset(env, ids)
 
@@ -133,6 +155,9 @@ def test_real_environment_step_snapshots_terminal_values_before_partial_autorese
     assert infos["step"]["human_pos_z"].tolist() == pytest.approx([0.07, 0.07])
     assert infos["step"]["human_acc_z"].tolist() == pytest.approx([2, 2])
     assert infos["step"]["human_target_vel_z"][0].item() != 0
+    for name, expected in (("drz", 0.02), ("vrz", 0.04), ("arz", 0.3)):
+        assert infos["step"][name].tolist() == pytest.approx([expected, expected])
+        assert getattr(env, name)[0].item() == 0
     assert env.robustness.human_behavior.vel_cmd[0].item() == 0
     assert env.robustness.human_behavior.vel[0].item() == 0
     assert env.robustness.human_behavior.vel[1].item() == pytest.approx(0.42)
@@ -164,10 +189,11 @@ def test_runner_whitelist_collects_all_human_fields_and_npz_roundtrip(runner, tm
     fields = namespace["STEP_EXTRA_FIELDS"]
     assert len(set(fields)) == len(fields)
     assert set(HUMAN_STEP_EXTRA_FIELDS) <= set(fields)
-    names = {"_tensor_to_numpy", "_collect_step_extras"} if runner == "zero_action_policy_eval" else {"_tensor_to_numpy", "_collect_tensor_fields"}
+    step_collectors = {"zero_action_policy_eval", "random_policy_eval"}
+    names = {"_tensor_to_numpy", "_collect_step_extras"} if runner in step_collectors else {"_tensor_to_numpy", "_collect_tensor_fields"}
     namespace = load_definitions(path, names, namespace)
     state = fake_env().robustness.get_state()
-    if runner == "zero_action_policy_eval":
+    if runner in step_collectors:
         collected = namespace["_collect_step_extras"]({"step": state})
     else:
         collected = namespace["_collect_tensor_fields"](state, fields)
@@ -186,7 +212,7 @@ def test_new_and_legacy_yaml_supported_by_strict_config_loaders(runner):
     namespace = load_definitions(path, {"_set_known_attrs"}, {"Any": Any})
     paths = [ROOT / "environments/configs/template_eval_disturbance.yaml",
              *sorted((ROOT / "environments/configs").glob("human_*_eval.yaml"))]
-    assert len(paths) == 4
+    assert len(paths) >= 4
     for config_path in paths:
         values = yaml.safe_load(config_path.read_text())["robustness"]
         cfg = make_cfg()

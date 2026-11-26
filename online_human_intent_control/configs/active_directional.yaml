@@ -1,0 +1,56 @@
+env_config: environments/configs/unified_tracking_constant.yaml
+policy_config: baselines/configs/acados_nmpc_unified.yaml
+human_profiles: online_human_intent_control/configs/human_profiles.yaml
+source_manifest: online_human_intent_control/results/directional_feedback_wait_001/source_manifest.json
+seed: 20261119
+env_overrides:
+  env:
+    episode_length_s: 60.0
+    num_envs: 500
+    device: cuda:0
+  sim:
+    dt: 0.005555555555555556
+    decimation: 3
+  unified_tracking_task:
+    trajectory_types: [constant]
+    trajectory_type_weights: [1.0]
+    constant_goal_range: [0.2, 0.5]
+    constant_initialization_mode: independent_uniform
+    initial_ball_position_range: [0.1, 0.6]
+    min_initial_reference_distance: 0.05
+    random_ramp_dwell_num_segments: 16
+  robustness:
+    enabled: true
+    external_disturbance_enabled: true
+policy_overrides:
+  human_motion:
+    enabled: true
+control:
+  temperature: 1.0
+  initial_query: 0.35
+feedback:
+  stable_seconds: 0.5
+  collect_seconds: 0.5
+  answer_threshold: 0.002
+  tracking_error: 0.005
+  position_range: 0.005
+  max_ball_speed: 0.02
+  max_angle: 0.03490658503988659
+  max_angular_speed: 0.1
+  timeout_seconds: 10.0
+numerics:
+  relative_tolerance: 1.0e-8
+  absolute_tolerance: 1.0e-10
+  quantile_tolerance: 1.0e-7
+  initial_panels: 16
+  max_panels: 256
+  retry_panels: 1024
+experiment:
+  smoke_envs: 2
+  smoke_seconds: 20.0
+  calibration_envs: 30
+  calibration_train: 20
+  formal_envs: 500
+  horizon: 60.0
+  query_budget: 50.0
+  bootstrap_replicates: 2000

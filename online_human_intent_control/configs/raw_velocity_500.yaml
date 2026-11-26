@@ -1,0 +1,76 @@
+# Bayesian-follow raw variance contraction: alpha_min=0, c_full=0.6.
+# Reuse the comprehensive baseline physical inputs and seed.
+env_config: online_human_intent_control/results/closed_loop_20261118_wait15_bounded_500/frozen_inputs/environment.yaml
+policy_config: online_human_intent_control/results/closed_loop_20261118_wait15_bounded_500/frozen_inputs/nmpc.yaml
+human_profiles: online_human_intent_control/results/closed_loop_20261118_wait15_bounded_500/frozen_inputs/human_profiles.yaml
+human_group: middle
+seed: 2026
+env_overrides:
+  task_name: unified_tracking
+  interface_name: velocity
+  env:
+    episode_length_s: 30.0
+    num_envs: 500
+  sim:
+    dt: 0.005555555555555556
+    decimation: 3
+  unified_tracking_task:
+    trajectory_types:
+    - constant
+    trajectory_type_weights:
+    - 1.0
+    constant_goal_range:
+    - 0.2
+    - 0.5
+    constant_initialization_mode: independent_uniform
+    initial_ball_position_range:
+    - 0.1
+    - 0.6
+    min_initial_reference_distance: 0.05
+    random_ramp_dwell_num_segments: 12
+  robustness:
+    enabled: true
+    external_disturbance_enabled: true
+policy_overrides:
+  human_motion:
+    enabled: true
+estimator:
+  method: bayes_continuous
+  source_run: refine_offline_human_intent_estimation/results/simulation_02/formal_001
+  selection_key: '0'
+control:
+  strategy: follow
+  wait_seconds: 15.0
+  freeze_mode: latest
+  freeze_window_seconds: 1.0
+velocity_weighting:
+  mode: raw
+  alpha_min: 0.0
+  constant: 0.5
+  ramp_seconds: 4.0
+  smoothing_seconds: 0.75
+  calibration_file: null
+  audit: true
+  c_full: 0.6
+hover:
+  ou_theta_range:
+  - 1.5
+  - 2.5
+  ou_std_range:
+  - 0.02
+  - 0.03
+  height_kp: 1.0
+  max_velocity: 0.1
+  max_acc: 0.5
+  seed: null
+runner:
+  target_episodes: 500
+  max_steps: null
+  render: false
+  save_rollout: true
+  first_episode_only: true
+  archive_profile: weighted
+  estimator_workers: 8
+logging:
+  root_dir: online_human_intent_control/results
+  run_name: null

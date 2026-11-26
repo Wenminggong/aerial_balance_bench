@@ -1,0 +1,108 @@
+# Cooperative human with goal-independent random drone hover jitter.
+# See docs/random_hover_policy.md for sampling, limits and diagnostics.
+task_name: unified_tracking
+interface_name: velocity
+env:
+  seed: 2026
+  num_envs: 1000
+  episode_length_s: 20.0
+  device: cuda:0
+unified_tracking_task:
+  trajectory_types: [constant]
+  trajectory_type_weights: [1.0]
+  constant_goal_range: [0.2, 0.5]
+  constant_initialization_mode: independent_uniform
+  initial_ball_position_range: [0.10, 0.60]
+  min_initial_reference_distance: 0.05
+  random_ramp_dwell_num_segments: 7
+velocity_interface:
+  max_acc: 5.0
+  max_velocity: 0.0
+random_policy:
+  # Independent uniform sampling per environment at episode reset.
+  # Equal endpoints give fixed parameters. OU std is stationary std (m/s).
+  ou_theta_range: [1.5, 2.5]  # 1/s
+  ou_std_range: [0.020, 0.030]  # m/s
+  height_kp: 1.0  # 1/s
+  max_velocity: 0.10  # m/s; also try 0.1 with the same OU ranges
+  max_acc: 0.5  # m/s^2
+  seed: null  # Resolved environment seed; separate parameter/noise RNGs.
+robustness:
+  enabled: true
+  ball_mass_variation_enabled: false
+  controller_gain_variation_enabled: false
+  action_delay_enabled: false
+  velocity_response_enabled: false
+  # The following OU fields affect the HUMAN endpoint only.
+  external_disturbance_enabled: true
+  human_behavior_type: cooperative
+  human_ou_enabled: true
+  human_vel_max_acc: 0.5
+  human_pos_feedback_sample: false
+  human_pos_k_base: 3.0 # 回中增益
+  human_pos_deadzone: 0.20
+  external_disturbance_ou_mu: 0.0
+  external_disturbance_ou_theta_range: [0.5, 1.0]
+  external_disturbance_ou_sigma_range: [0.01, 0.05]
+  external_disturbance_ou_clip: 0.03
+  # 外环：球位置误差 -> 目标梁角
+  # human_angle_kp_min: 0.2
+  # human_angle_kp_max: 0.5
+  # human_angle_ti_min: 1.0   # 积分时间，单位 s
+  # human_angle_ti_max: 3.0
+  # human_angle_td_min: 0.6  # 微分时间，单位 s
+  # human_angle_td_max: 0.9
+  # 内环：梁角误差 -> 人端速度
+  # human_vel_kp_min: 2.0
+  # human_vel_kp_max: 5.0
+
+  # # strong human
+  # human_angle_kp_min: 0.4
+  # human_angle_kp_max: 0.5
+  # human_angle_ti_min: 2.333   # 积分时间，单位 s
+  # human_angle_ti_max: 3.0
+  # human_angle_td_min: 0.80  # 微分时间，单位 s
+  # human_angle_td_max: 0.90
+  # human_vel_kp_min: 4.0
+  # human_vel_kp_max: 5.0
+
+  # # middle human
+  # human_angle_kp_min: 0.3
+  # human_angle_kp_max: 0.4
+  # human_angle_ti_min: 1.667   # 积分时间，单位 s
+  # human_angle_ti_max: 2.333
+  # human_angle_td_min: 0.70  # 微分时间，单位 s
+  # human_angle_td_max: 0.80
+  # human_vel_kp_min: 3.0
+  # human_vel_kp_max: 4.0
+
+  # weak human
+  human_angle_kp_min: 0.2
+  human_angle_kp_max: 0.3
+  human_angle_ti_min: 1.0   # 积分时间，单位 s
+  human_angle_ti_max: 1.667
+  human_angle_td_min: 0.60  # 微分时间，单位 s
+  human_angle_td_max: 0.70
+  human_vel_kp_min: 2.0
+  human_vel_kp_max: 3.0
+
+
+  # 以下参数目前只能指定固定值，不支持区间采样
+  human_vel_ti: 1000.0
+  human_vel_td: 0.0
+  human_angle_max_theta_change_deg: 0.1
+unified_tracking_evaluator:
+  episode_length_s: 20.0
+  num_eval_episodes: 1000
+runner:
+  target_episodes: 1000
+  max_steps: null
+  render: false
+  save_rollout: true
+  hover_diagnostics:
+    late_start_s: 5.0
+    mean_velocity_tolerance: 0.003  # abs(mean actual vrz), m/s
+    height_tolerance: 0.06  # max abs(drz) over the whole episode, m
+logging:
+  root_dir: logs/human_behavior
+  run_name: null  # Automatic unique directory; existing directories are refused.

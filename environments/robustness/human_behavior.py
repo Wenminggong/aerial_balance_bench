@@ -90,6 +90,7 @@ class HumanBehaviorModel:
             "human_angle_kp_min", "human_angle_kp_max", "human_angle_ti_min", "human_angle_ti_max",
             "human_angle_td_min", "human_angle_td_max", "human_angle_max_theta_change_deg",
             "human_vel_kp_min", "human_vel_kp_max", "human_vel_ti", "human_vel_td", "human_vel_max_acc",
+            "human_vel_max_speed",
             "human_pos_k_base", "human_pos_deadzone", "human_pos_corr_max", "human_pos_corr_tau",
             "human_pos_k_base_min", "human_pos_k_base_max", "human_pos_deadzone_min",
             "human_pos_deadzone_max", "human_pos_corr_tau_min", "human_pos_corr_tau_max",
@@ -213,6 +214,11 @@ class HumanBehaviorModel:
         delta_vel += self.vel_kp * self.vel_td / dt * (theta_error - 2 * self.theta_error_prev1 + self.theta_error_prev2)
         max_change = self.vel_max_acc * dt
         delta_vel = torch.clamp(delta_vel, -max_change, max_change)
+        speed_limit = float(self.cfg.human_vel_max_speed)
+        if speed_limit > 0:
+            # Clamp the cumulative PID state itself, not only its downstream output.
+            # Otherwise a persistent task error could defeat the bounded recentering term.
+            delta_vel = torch.clamp(self.cpid_vel + delta_vel, -speed_limit, speed_limit) - self.cpid_vel
         safe_change = torch.where(max_change > 0, max_change, torch.ones_like(max_change))
         self.cpid_action.copy_(-delta_vel / safe_change)
         # Old human endpoint sign: -normalized_action * max_change == delta_vel.
@@ -241,6 +247,8 @@ class HumanBehaviorModel:
         else:
             self.ou_state.zero_()
         self.vel_des.copy_(self.behavior_term - self.pos_feedback + self.ou_state)
+        if speed_limit > 0:
+            self.vel_des.clamp_(-speed_limit, speed_limit)
         delta = torch.clamp(self.vel_des - self.vel_cmd, -max_change, max_change)
         self.vel_target.copy_(self.vel_cmd + delta)
         self.acc_cmd.copy_(delta / dt)

@@ -1,6 +1,7 @@
 """Baseline policies for Aerial-Balance-Bench."""
 
 from .base_policy import BasePolicy, BasePolicyCfg, ObservationIndex
+from .random_policy import RandomPolicy, RandomPolicyCfg
 from .acados_nmpc_policy import AcadosNMPCPolicy, AcadosNMPCPolicyCfg
 from .cpid_policy import AnglePIDCfg, CPIDPolicy, CPIDPolicyCfg, VelocityPIDCfg
 from .model_state_predictor import (
@@ -46,6 +47,8 @@ __all__ = [
     "AdaptiveVelocityActor",
     "BasePolicy",
     "BasePolicyCfg",
+    "RandomPolicy",
+    "RandomPolicyCfg",
     "CPIDPolicy",
     "CPIDPolicyCfg",
     "MLPNetworkCfg",

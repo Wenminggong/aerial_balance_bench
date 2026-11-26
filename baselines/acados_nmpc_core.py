@@ -773,6 +773,8 @@ class AcadosNMPCController:
                     check_code_reuse_possible=True,
                 )
             self._solvers = list(self._batch_solver.ocp_solvers)
+        self._flat_batch_io = self._batch_solver is not None and all(
+            hasattr(self._batch_solver, name) for name in ("get_flat", "set_flat"))
         self.reset()
 
     @property
@@ -825,8 +827,11 @@ class AcadosNMPCController:
         else:
             self._batch_solver.constraints_set(0, "lbx", initial_states)
             self._batch_solver.constraints_set(0, "ubx", initial_states)
-            for stage in range(self.n_horizon + 1):
-                self._batch_solver.set(stage, "p", parameters[:, stage, :])
+            if self._flat_batch_io:
+                self._batch_solver.set_flat("p", parameters.reshape(self.num_envs, -1))
+            else:
+                for stage in range(self.n_horizon + 1):
+                    self._batch_solver.set(stage, "p", parameters[:, stage, :])
 
         call_exception: Exception | None = None
         try:
@@ -857,6 +862,17 @@ class AcadosNMPCController:
         failed_ids: list[int] = []
         delta_limit = float(self.cfg.constraints.max_acc) * float(self.cfg.solver.step_dt)
 
+        # Native flat transfers avoid tens of thousands of Python/C calls for
+        # large batches. Stage order and the warm-start shift remain identical.
+        flat = None
+        if self._flat_batch_io:
+            try:
+                flat = {name: self._batch_solver.get_flat(name) for name in ("x", "u", "sl", "su")}
+                flat["x"] = flat["x"].reshape(self.num_envs, self.n_horizon + 1, NX)
+                flat["u"] = flat["u"].reshape(self.num_envs, self.n_horizon, NU)
+            except Exception:
+                flat = None
+
         for env_id, solver in enumerate(self._solvers):
             status = int(raw_statuses[env_id]) if env_id < raw_statuses.size else -1
             solver_time[env_id] = self._stat(solver, "time_tot")
@@ -867,18 +883,34 @@ class AcadosNMPCController:
                 cost[env_id] = float(solver.get_cost())
             except Exception:
                 pass
-            max_slack[env_id] = self._max_slack(solver)
+            if flat is None:
+                max_slack[env_id] = self._max_slack(solver)
+            else:
+                slacks = np.concatenate((flat["sl"][env_id], flat["su"][env_id]))
+                max_slack[env_id] = max(0., float(np.nanmax(np.abs(slacks)))) if slacks.size else np.nan
             if call_exception is None and status == 0:
                 try:
-                    candidate = np.asarray(solver.get(0, "u"), dtype=np.float64).reshape(NU)
+                    candidate = (flat["u"][env_id, 0] if flat is not None else
+                                 np.asarray(solver.get(0, "u"), dtype=np.float64).reshape(NU))
                 except Exception:
                     candidate = np.full(NU, np.nan)
                 if np.all(np.isfinite(candidate)) and np.all(np.abs(candidate) <= delta_limit + 1.0e-8):
                     action[env_id] = np.clip(candidate, -delta_limit, delta_limit)
                     fallback[env_id] = False
-                    self._shift_warm_start(solver)
+                    if flat is None:
+                        self._shift_warm_start(solver)
             if fallback[env_id]:
                 failed_ids.append(env_id)
+        if flat is not None and np.any(~fallback):
+            try:
+                x, u = flat["x"], flat["u"]
+                x[~fallback, :-1] = x[~fallback, 1:]
+                u[~fallback, :-1] = u[~fallback, 1:]
+                self._batch_solver.set_flat("x", x.reshape(self.num_envs, -1))
+                self._batch_solver.set_flat("u", u.reshape(self.num_envs, -1))
+            except Exception:
+                # Match the existing best-effort warm-start behavior.
+                pass
         if failed_ids:
             self.reset(failed_ids)
         return AcadosNMPCStepResult(

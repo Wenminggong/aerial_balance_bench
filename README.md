@@ -218,6 +218,10 @@ and ignored.
 Measured hand velocity and behavior diagnostics are available in step extras and
 evaluation rollouts without changing the policy observation or benchmark metrics.
 
+Offline continuous Bayesian estimation of the human goal and two behavior gains is
+available without Isaac Sim. See the [method and reproduction commands](offline_human_intent_estimation/docs/bayesian_joint.md)
+and the [two-participant real-data results](docs/analysis/bayesian_joint_real_results.md).
+
 An empty `delay_step_choices` keeps the legacy fixed `delay_step` behavior. A
 non-empty list takes precedence and samples one delay uniformly and independently
 for each environment whenever that environment resets; the sampled value remains
@@ -337,6 +341,11 @@ python3 scripts/zero_action_policy_eval.py \
 
 Logs are written under `logs/zero_action/` unless overridden by the YAML file or `--run_name`.
 
+For cooperative-human data with drone hover jitter, run
+`python3 scripts/random_policy_eval.py --episodes 2 --num_envs 2 --headless`.
+The [random hover policy guide](docs/random_hover_policy.md) covers per-episode OU
+sampling, shared velocity/acceleration limits, configuration, and episode diagnostics.
+
 ### Evaluate baselines
 
 CPID:
@@ -450,6 +459,75 @@ An optional `acados_nmpc_policy.human_motion.enabled` switch shares the current
 measured human endpoint velocity between the delay predictor and every NMPC
 stage. It defaults to `false` (reactive baseline); see the
 [human velocity model and paired evaluation commands](docs/acados_unified_nmpc.md#15-实测人速度的常值预测控制).
+
+For unknown human goals, the independent [online intent control workflow](docs/online_human_intent_control.md)
+combines frozen average-position or response-aware continuous Bayesian estimates
+with wait-and-hold or continuous-follow reference updates. The 50 s cooperative
+configs preserve the drone delay/response settings and use random hover before
+NMPC takeover. Validate the configuration without starting Isaac:
+
+```bash
+python3 -B scripts/online_human_intent_eval.py --validate-only
+```
+
+The guide includes all four evaluation commands, terminal-transition alignment,
+target isolation, report reconstruction, and the 500-environment / 12-scenario
+suite. It also documents the beam-coordinate projection correction found during
+online evaluation; results produced before that correction must remain separate.
+
+The separate [velocity weighting protocol](docs/online_human_intent_control.md#14-垂直速度权重调度100-回合探索性比较)
+compares seven Bayesian-follow schedules over weak/middle/strong human behavior,
+with 100 first episodes per group and a frozen calibration from historical data.
+It weights only each newly submitted absolute velocity command and audits the
+unchanged delay history. The existing environment and NMPC objective are preserved.
+
+```bash
+python3 -B scripts/velocity_weighting_suite.py --validate-only
+python3 -B scripts/velocity_weighting_suite.py --stage all
+# Rebuild figures, CSV tables and the Chinese report from the saved trajectories:
+python3 -B scripts/velocity_weighting_suite.py --stage analyze
+```
+
+Results use a new directory under `online_human_intent_control/results/`.
+Existing directories require explicit `--resume`; failed runs use new attempts
+with `--retry-failed`. Smoke uses only weak human behavior (14 episodes), followed by 2,100 comparison
+episodes, serially, and does not launch a new 500-episode comparison.
+
+The completed [100-episode comparison and interpretation](online_human_intent_control/results/velocity_weighting_100_20261119_001/comparison/interpretation_zh.md)
+contains all 21 groups (2,100 complete first episodes), figures, CSV tables, and
+independent archive checks. Lower command weights reduced full-horizon error in
+this single-seed run; uncertainty scheduling and historical calibration did not
+provide a consistent additional benefit across all three human groups.
+
+The current [raw threshold evaluation](docs/online_human_intent_control.md#15-raw-阈值调度500-回合与综合比较)
+uses `alpha_min: 0.3`, `c_full: 0.6`, and 0.75 s smoothing. Each human group
+uses 500 initial episodes and the original comprehensive seed 2026. This repeat
+skips smoke and changes only the weight floor from the earlier `alpha_min: 0.0` run.
+
+```bash
+python3 -B scripts/raw_velocity_suite.py \
+  --config online_human_intent_control/configs/raw_velocity_500_alpha03.yaml \
+  --output online_human_intent_control/results/raw_velocity_500_alpha03_20261119_001 \
+  --skip-smoke --stage all
+# Add --resume to continue an identical frozen run; --stage integrate rebuilds the comparison.
+```
+
+The new raw entry replaces the previous raw entry in
+[comprehensive figures and tables](online_human_intent_control/results/comprehensive_20261118/report_zh.md).
+All other methods reuse their original archives. The old `alpha_min: 0.0` run
+remains in `online_human_intent_control/results/raw_velocity_500_20261119_001/`,
+and the previous comprehensive comparison is copied to the new run's
+`protocol/comprehensive_before/`. Replacement verifies all non-raw CSV values
+are unchanged; plot labels and reports read the frozen run parameters.
+The default `c_full: 1.0` preserves the original raw schedule. The suite's original
+configuration and smoke requirement remain the defaults unless explicitly overridden.
+
+The [completed alpha_min=0.3 results](online_human_intent_control/results/raw_velocity_500_alpha03_20261119_001/comparison/report_zh.md)
+contain 1,500 complete episodes with no early termination or solver fallback.
+Full-horizon control and intent errors are lower than full control in all three
+groups. Compared with `alpha_min=0.0`, weak improves while middle/strong ball
+errors increase; the detailed report retains this tradeoff and independent
+bootstrap intervals. These are single-seed results.
 
 The acados objective weights can be tuned sequentially with one rollout per
 invocation. The workflow fixes the mixed environment and `N=30`, records a

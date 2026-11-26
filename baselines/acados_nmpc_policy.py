@@ -176,6 +176,13 @@ class AcadosNMPCPolicy(BasePolicy):
         self.fallback = torch.ones((self.num_envs,), device=self.device)
         self.controller_wall_time = torch.zeros((self.num_envs,), device=self.device)
         self.policy_wall_time = torch.zeros((self.num_envs,), device=self.device)
+        self.control_active = torch.ones((self.num_envs,), dtype=torch.bool, device=self.device)
+        self.solver_called = torch.zeros_like(self.control_active)
+        self.command_weight_state = {
+            name: torch.zeros((self.num_envs,), device=self.device, dtype=torch.float32)
+            for name in ("weight", "nominal_increment", "nominal_command", "requested_command",
+                         "submitted_command", "applied", "acceleration_limited", "velocity_limited")
+        }
 
     @property
     def consumed_observation_fields(self) -> tuple[str, ...]:
@@ -221,14 +228,33 @@ class AcadosNMPCPolicy(BasePolicy):
         self.fallback[ids] = 1.0
         self.controller_wall_time[ids] = 0.0
         self.policy_wall_time[ids] = 0.0
+        self.control_active[ids] = True
+        self.solver_called[ids] = False
+        for value in self.command_weight_state.values():
+            value[ids] = 0.0
 
     def act(
         self,
         observations: dict[str, torch.Tensor] | torch.Tensor,
         extras: dict | None = None,
+        *,
+        control_mask: torch.Tensor | None = None,
+        external_actions: torch.Tensor | None = None,
+        command_weight: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Compute one bounded velocity-command increment per environment."""
+        """Choose NMPC/external increments before advancing command history.
+
+        Masked rows execute external actions, with status -2 (not controlled).
+        Mixed batches still solve all rows; only active rows consume the result.
+        """
         policy_start = time.perf_counter()
+        mask, external = self._validate_action_selection(control_mask, external_actions)
+        if command_weight is not None:
+            if not isinstance(command_weight, torch.Tensor) or command_weight.shape != (self.num_envs, 1):
+                raise ValueError("command_weight must have shape (num_envs, 1).")
+            if not torch.isfinite(command_weight).all() or torch.any((command_weight < 0) | (command_weight > 1)):
+                raise ValueError("command_weight must be finite and in [0, 1].")
+            command_weight = command_weight.to(device=self.device, dtype=torch.float32)
         raw = self._extract_policy_observation(observations)
         expected_shape = (self.num_envs, len(self.raw_observation_fields))
         if raw.shape != expected_shape:
@@ -274,6 +300,89 @@ class AcadosNMPCPolicy(BasePolicy):
         if self.cfg.human_motion.enabled:
             parameters[..., 5] = self.human_velocity_z_used[:, None]
 
+        entering = mask & ~self.control_active
+        if torch.any(entering):
+            # Preserve accumulated commands and pending external actions.
+            self.controller.reset(entering.nonzero(as_tuple=False).flatten().cpu().tolist())
+        self.control_active.copy_(mask)
+        self.solver_called.fill_(bool(torch.any(mask)))
+        if torch.any(mask):
+            action = self._solve_action(state, parameters, policy_start)
+        else:
+            action = torch.zeros((self.num_envs, 1), device=self.device)
+            self.controller_wall_time.zero_()
+        if torch.any(~mask):
+            action[~mask] = external[~mask]
+            self.solver_status[~mask] = -2.0
+            self.solver_success[~mask] = 0.0
+            self.fallback[~mask] = 0.0
+            for buffer in (self.solver_time, self.qp_time, self.sqp_iterations,
+                           self.qp_iterations, self.cost, self.max_slack):
+                buffer[~mask] = float("nan")
+
+        action = self._weight_new_command(action, mask, command_weight)
+        self.model_state.copy_(state)
+        self.action.copy_(action)
+        self.reference_pg.copy_(pg)
+        self.reference_vg.copy_(vg)
+        self.state_predictor.update_after_action(action)
+        self.policy_wall_time.fill_(time.perf_counter() - policy_start)
+        return action.clone()
+
+    def _weight_new_command(self, action, mask, weight):
+        """Scale only the new absolute command, before the single history commit."""
+        previous = self.state_predictor.command_z[:, 0]
+        nominal = previous + action[:, 0]
+        eligible = mask & (self.fallback == 0)
+        applied = eligible if weight is not None else torch.zeros_like(eligible)
+        values = torch.ones_like(previous) if weight is None else weight[:, 0]
+        requested = torch.where(applied, values * nominal, nominal)
+        maximum = float(self.cfg.constraints.max_velocity)
+        limit = float(self.cfg.constraints.max_acc) * self.step_dt
+        delta = (requested - previous).clamp(-limit, limit)
+        # Exact identity, including rounding, for existing callers and alpha == 1.
+        changed = applied & (values != 1)
+        result = torch.where(changed[:, None], delta[:, None], action)
+        submitted = previous + result[:, 0]
+        before_velocity_limit = submitted
+        if maximum > 0:
+            submitted = submitted.clamp(-maximum, maximum)
+        for name, value in {
+            "weight": values, "nominal_increment": action[:, 0], "nominal_command": nominal,
+            "requested_command": requested, "submitted_command": submitted, "applied": applied,
+            "acceleration_limited": changed & ((requested - previous).abs() > limit),
+            "velocity_limited": changed & (submitted != before_velocity_limit),
+        }.items():
+            self.command_weight_state[name].copy_(value)
+        return result
+
+    def _validate_action_selection(
+        self, control_mask: torch.Tensor | None, external_actions: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        mask = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
+        if control_mask is not None:
+            if not isinstance(control_mask, torch.Tensor) or control_mask.dtype != torch.bool:
+                raise ValueError("control_mask must be a boolean tensor.")
+            if control_mask.shape != (self.num_envs,):
+                raise ValueError("control_mask must have shape (num_envs,).")
+            mask = control_mask.to(self.device)
+        external = torch.zeros((self.num_envs, 1), device=self.device)
+        if external_actions is None:
+            if torch.any(~mask):
+                raise ValueError("external_actions are required for inactive rows.")
+        else:
+            if not isinstance(external_actions, torch.Tensor) or external_actions.shape != external.shape:
+                raise ValueError("external_actions must have shape (num_envs, 1).")
+            external = external_actions.to(device=self.device, dtype=torch.float32)
+            limit = float(self.cfg.constraints.max_acc) * self.step_dt
+            if not torch.all(torch.isfinite(external)) or torch.any(external.abs() > limit + 1e-6):
+                raise ValueError("external_actions must be finite bounded increments.")
+        return mask, external
+
+    def _solve_action(
+        self, state: torch.Tensor, parameters: torch.Tensor, policy_start: float,
+    ) -> torch.Tensor:
+        """Contain solver failures independently from external action selection."""
         try:
             result = self.controller.solve(
                 state.detach().cpu().numpy(), parameters.detach().cpu().numpy()
@@ -324,13 +433,7 @@ class AcadosNMPCPolicy(BasePolicy):
             self.fallback.fill_(1.0)
             self.controller_wall_time.fill_(time.perf_counter() - policy_start)
 
-        self.model_state.copy_(state)
-        self.action.copy_(action)
-        self.reference_pg.copy_(pg)
-        self.reference_vg.copy_(vg)
-        self.state_predictor.update_after_action(action)
-        self.policy_wall_time.fill_(time.perf_counter() - policy_start)
-        return action.clone()
+        return action
 
     def _human_velocity_input(self, extras: dict | None) -> torch.Tensor | None:
         """Validate a fresh measurement before entering the solver fallback boundary."""
@@ -368,6 +471,8 @@ class AcadosNMPCPolicy(BasePolicy):
     def get_state(self) -> dict[str, torch.Tensor]:
         """Return per-environment solver, preview, and predictor diagnostics."""
         return {
+            "acados_nmpc_control_active": self.control_active,
+            "acados_nmpc_solver_called": self.solver_called,
             "acados_nmpc_human_motion_enabled": torch.full(
                 (self.num_envs,), float(self.cfg.human_motion.enabled), device=self.device
             ),
@@ -395,6 +500,7 @@ class AcadosNMPCPolicy(BasePolicy):
             "acados_nmpc_controller_wall_time": self.controller_wall_time,
             "acados_nmpc_policy_wall_time": self.policy_wall_time,
             **self.state_predictor.get_state(),
+            **{"velocity_weight_" + key: value for key, value in self.command_weight_state.items()},
         }
 
     def get_resolved_metadata(self) -> dict[str, Any]:
@@ -406,6 +512,7 @@ class AcadosNMPCPolicy(BasePolicy):
             "acados_template_distribution_version": acados_template_distribution_version(),
             "acados_build_fingerprint": controller_fingerprint(self.controller_cfg),
             "acados_build_directory": str(self.controller.build_dir),
+            "acados_batch_io": "native_flat" if getattr(self.controller, "_flat_batch_io", False) else "stagewise",
             "parameter_fields": list(parameter_fields(self.controller_cfg)),
             "parameter_dimension": parameter_dimension(self.controller_cfg),
             "human_motion_enabled": self.cfg.human_motion.enabled,

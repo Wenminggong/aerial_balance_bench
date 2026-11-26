@@ -33,6 +33,41 @@ def make_model(mode="cooperative", n=1, **overrides):
     return model
 
 
+def test_bounded_speed_resists_persistent_error_in_both_directions_and_resets_partially():
+    model = make_model(n=2, human_vel_max_speed=1., human_pos_corr_max=2.,
+                       human_pos_feedback_sample=False, human_pos_deadzone=.2,
+                       human_pos_k_base=3., human_ou_enabled=False,
+                       human_angle_kp_min=.5, human_angle_kp_max=.5,
+                       human_angle_ti_min=1., human_angle_ti_max=1.,
+                       human_vel_kp_min=5., human_vel_kp_max=5.)
+    dt = 1 / 60
+    positions = torch.zeros(2)
+    previous = torch.zeros(2, 1)
+    for _ in range(1800):
+        model.prepare_step(torch.tensor([-.3, .3]), torch.zeros(2), positions, dt, 3)
+        assert model.cpid_vel.abs().max() <= 1
+        assert model.vel_des.abs().max() <= 1
+        for _ in range(3):
+            command = model.advance_substep().clone()
+            assert command.abs().max() <= 1 + 1e-7
+            assert (command-previous).abs().max() <= .5*dt/3 + 1e-6
+            positions += command[:, 0] * dt/3
+            previous = command
+        # Integrating the submitted command is a human-model check, not an Isaac rollout.
+        assert positions.abs().max() < 1.0
+    assert torch.all(positions.abs() > .2)
+    untouched = model.cpid_vel[1].clone()
+    model.reset(torch.tensor([0]), torch.zeros(2))
+    assert model.cpid_vel[0] == 0
+    torch.testing.assert_close(model.cpid_vel[1], untouched)
+
+
+@pytest.mark.parametrize("limit", [-1., float("nan"), float("inf")])
+def test_invalid_human_speed_limit_rejected(limit):
+    with pytest.raises(ValueError, match="human_vel_max_speed"):
+        make_model(human_vel_max_speed=limit)
+
+
 @pytest.mark.parametrize("mode", ["cooperative", "random-walk", "disturbed"])
 def test_matches_independent_scalar_legacy_recurrence(mode):
     """Compare all stages against scalar equations, with a fixed noise sequence."""

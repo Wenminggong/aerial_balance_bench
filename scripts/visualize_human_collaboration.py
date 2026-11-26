@@ -3,6 +3,9 @@
 
 Run from the repository root with no arguments for structured-residual NMPC.
 Use --data-dir to plot another controller's human collaboration results.
+Use --goal-from-directory to draw a fixed desired position from a directory
+suffix such as _025 (0.25 m) or _045 (0.45 m), optionally followed by _test.
+Without this option, desired positions still come from the logged obs_pg.
 Human velocity falls back to a local linear position fit when not recorded;
 the plot and JSON manifest explicitly identify this offline estimate.
 """
@@ -12,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -83,8 +87,18 @@ def load_trial(path: Path, window_s: float) -> tuple[dict[str, np.ndarray], dict
     return data, info
 
 
-def plot_mode(mode: Path, output: Path, window_s: float) -> dict:
+def directory_goal_position(mode: Path) -> float:
+    """Read the zero-padded centimetre target encoded in a group name."""
+    match = re.search(r"_(\d{3})(?:_test)?$", mode.name)
+    if match is None:
+        raise ValueError(f"Expected a goal suffix such as _025 or _045: {mode.name}")
+    return int(match.group(1)) / 100.0
+
+
+def plot_mode(mode: Path, output: Path, window_s: float, *,
+              goal_from_directory: bool = False) -> dict:
     """Overlay every trial in one motion folder, retaining its full duration."""
+    fixed_goal = directory_goal_position(mode) if goal_from_directory else None
     paths = sorted(mode.glob("*/samples.npz"))
     trials = [load_trial(path, window_s) for path in paths]
     panels = [("obs_pb", "Ball position\n(m)"), ("obs_theta", "Beam angle\n(rad)"),
@@ -113,9 +127,11 @@ def plot_mode(mode: Path, output: Path, window_s: float) -> dict:
                 label=f"{label} range after 5 s",
             )
             info["ball_position_range_after_5s_m"] = {"min": lower, "max": upper}
-    # A single dashed line suffices when every trial has the same constant goal.
-    goal = trials[0][0]["obs_pg"][0]
-    constant_goal = all(np.allclose(data["obs_pg"], goal, rtol=0, atol=1e-10) for data, _ in trials)
+    # An explicit directory goal replaces only the plotted reference; the
+    # observation arrays and the default logged-reference behavior stay intact.
+    goal = fixed_goal if fixed_goal is not None else trials[0][0]["obs_pg"][0]
+    constant_goal = fixed_goal is not None or all(
+        np.allclose(data["obs_pg"], goal, rtol=0, atol=1e-10) for data, _ in trials)
     end = max(data["t_trial"][-1] for data, _ in trials)
     if constant_goal:
         axes[0].axhline(goal, color="#343434", linestyle="--", linewidth=1.6,
@@ -151,7 +167,9 @@ def plot_mode(mode: Path, output: Path, window_s: float) -> dict:
         files.append(str(path))
     plt.close(fig)
     print(f"{mode.name}: {len(trials)} trials -> {files[0]}")
-    return {"mode": mode.name, "figures": files, "trials": [info for _, info in trials]}
+    return {"mode": mode.name, "figures": files, "trials": [info for _, info in trials],
+            "desired_position": {"source": "directory_name" if goal_from_directory else "obs_pg",
+                                 "constant_m": float(goal) if constant_goal else None}}
 
 
 def main() -> None:
@@ -159,6 +177,8 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     parser.add_argument("--output-dir", type=Path, help="Defaults to <data-dir>/visualizations.")
     parser.add_argument("--human-velocity-window-s", type=float, default=0.2)
+    parser.add_argument("--goal-from-directory", action="store_true",
+                        help="Use _025/_045 directory suffixes as fixed goals in metres instead of obs_pg.")
     args = parser.parse_args()
     if not np.isfinite(args.human_velocity_window_s) or args.human_velocity_window_s <= 0:
         parser.error("--human-velocity-window-s must be finite and positive")
@@ -169,9 +189,11 @@ def main() -> None:
     output = args.output_dir.expanduser().resolve() if args.output_dir else data_dir / "visualizations"
     output.mkdir(parents=True, exist_ok=True)
     plt.rcParams.update({"font.size": 11, "axes.labelsize": 11, "pdf.fonttype": 42})
-    results = [plot_mode(mode, output, args.human_velocity_window_s) for mode in modes]
+    results = [plot_mode(mode, output, args.human_velocity_window_s,
+                         goal_from_directory=args.goal_from_directory) for mode in modes]
     manifest = {"time_source": "t_trial (seconds since trial start)",
-                "fields": {"ball_position_m": "obs_pb", "desired_position_m": "obs_pg",
+                "fields": {"ball_position_m": "obs_pb",
+                           "desired_position_m": "directory_name" if args.goal_from_directory else "obs_pg",
                            "beam_angle_rad": "obs_theta", "drone_velocity_up_mps": "obs_vrz",
                            "human_position_up_m": "human_pos_z"},
                 "modes": results}

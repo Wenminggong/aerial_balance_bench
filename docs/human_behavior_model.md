@@ -63,6 +63,8 @@ theta_target += delta_theta
 q = theta_target - theta
 delta_v = clip(Kp_v * (q - q_prev) + Kp_v * dt / Ti_v * q
                + Kp_v * Td_v / dt * (q - 2*q_prev + q_prev2), +/- max_acc * dt)
+if max_speed > 0:
+    delta_v = clip(v_cpid + delta_v, +/- max_speed) - v_cpid
 human_cpid_action = -delta_v / (max_acc * dt)
 v_cpid += delta_v
 ```
@@ -114,6 +116,8 @@ ou_state  = clip(ou_state, +/- ou_clip)  # only if ou_clip > 0
 `human_ou_enabled=false` clears the OU contribution. Final execution is:
 
 ```text
+if max_speed > 0:
+    v_desired = clip(v_desired, +/- max_speed)
 delta = clip(v_desired - v_command, +/- max_acc * dt)
 v_target = v_command + delta
 v_increment = delta / decimation
@@ -121,7 +125,11 @@ v_increment = delta / decimation
 
 Each physics substep advances by `v_increment`; the last substep lands exactly
 on `v_target`. Thus the command changes by at most `max_acc * physics_dt` per
-substep. There is no additional total velocity cap or hard hand-position clamp.
+substep. `human_vel_max_speed=0` preserves the uncapped model. A positive value
+also writes the human slider joint's PhysX velocity limit on reset. Bounding the
+cumulative CPID velocity prevents unlimited internal speed accumulation from
+overwhelming the bounded recentering term. The outer angle target remains
+unchanged; no hard hand-position clamp is introduced.
 The acceleration bound applies to the command, not to measured physical motion.
 
 ## Configuration
@@ -141,6 +149,7 @@ Zero integral times, zero filter time, and equal range endpoints are valid.
 | `human_vel_kp_min/max` | 2 / 5 | Cooperative inner Kp |
 | `human_vel_ti`, `human_vel_td` | 1000, 0 | Inner PID times, s |
 | `human_vel_max_acc` | 0.5 | PID and final command acceleration limit, m/s² |
+| `human_vel_max_speed` | 0 (disabled) | Positive values bound the cumulative PID velocity, final desired velocity, and human slider joint velocity in PhysX, m/s. The existing acceleration ramp is retained. |
 | `human_pos_feedback_sample` | true | Sample recentering parameters on reset |
 | `human_pos_k_base_min/max` | 2 / 4 | Recentring gain, 1/s |
 | `human_pos_deadzone_min/max` | 0.03 / 0.08 | Deadzone, m |
@@ -248,11 +257,20 @@ From the repository root, in the Isaac Sim / Isaac Lab environment:
 python scripts/zero_action_policy_eval.py --config environments/configs/human_cooperative_eval.yaml --episodes 2 --num_envs 2 --headless
 python scripts/zero_action_policy_eval.py --config environments/configs/human_random_walk_eval.yaml --episodes 2 --num_envs 2 --headless
 python scripts/zero_action_policy_eval.py --config environments/configs/human_disturbed_eval.yaml --episodes 2 --num_envs 2 --headless
-python scripts/cpid_policy_eval.py --config baselines/configs/cpid_target_position_eval_delay_free.yaml --env_config environments/configs/human_cooperative_eval.yaml --episodes 2 --num_envs 2 --headless
+python scripts/cpid_policy_eval.py --config baselines/configs/cpid_target_position_eval_delay_free.yaml --env_config environments/configs/human_random_walk_eval.yaml --episodes 2 --num_envs 2 --headless
 ```
 
-The example environment horizon is 2 s. Zero-action runs verify the plant and
-logging rather than successful balancing. For deterministic direction checks,
+The cooperative config uses `task_name: unified_tracking` with
+`trajectory_types: [constant]`, a fixed goal of 0.35 m, and initial ball positions
+sampled in [0.05, 0.65] m with a minimum reference distance of 0.05 m. It defaults
+to 50 environments and 50 completed episodes with a 20 s episode horizon;
+`runner.max_steps: null` lets the runner calculate the total step budget. The
+random-walk and disturbed examples retain the target-position task and 2 s
+horizon. The legacy CPID runner supports only the target-position task, so its
+example uses the random-walk config.
+
+Zero-action runs verify the plant and logging rather than successful balancing.
+For deterministic direction checks,
 disable OU, disable recentering parameter sampling, set PID/behavior sampling
 ranges to equal endpoints, and fix the seed. The normal task still owns initial
 ball position sampling. Switching drone interface or task uses the existing
