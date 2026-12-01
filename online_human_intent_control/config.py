@@ -199,8 +199,6 @@ def resolve_policy(values: dict, environment: dict, dt: float) -> dict:
         cfg.solver.step_dt = dt
     if not math.isclose(cfg.solver.step_dt, dt, rel_tol=0, abs_tol=1e-10):
         raise ValueError("NMPC step_dt must match the environment")
-    if not cfg.human_motion.enabled:
-        raise ValueError("This protocol requires human_motion.enabled=true")
     if not cfg.response.enabled:
         cfg.response.tau_s, cfg.response.gain, cfg.response.bias = 0., 1., 0.
     for name in ("tau_s", "gain", "bias"):
@@ -333,8 +331,10 @@ def load_experiment(path: str | Path = DEFAULT_CONFIG, overrides: dict | None = 
         if weight_values.get("calibration_file"):
             weight_values["calibration_file"] = str(resolve_path(weight_values["calibration_file"], path.parent))
         weighting = VelocityWeightCfg(**weight_values)
-        if cfg["estimator"]["method"] != "bayes_continuous" or schedule.strategy != "follow":
-            raise ValueError("Velocity weighting requires bayes_continuous / follow")
+        window_weight = (cfg["estimator"]["method"] == "window_average"
+                         and weighting.mode in ("full", "raw") and weighting.calibration_file is None)
+        if schedule.strategy != "follow" or (cfg["estimator"]["method"] != "bayes_continuous" and not window_weight):
+            raise ValueError("Velocity weighting requires bayes_continuous / follow or window_average / follow with full or raw")
         cfg["velocity_weighting"] = asdict(weighting)
         if weighting.calibration_file:
             calibrated = Calibration(weighting.calibration_file)
@@ -357,6 +357,8 @@ def load_experiment(path: str | Path = DEFAULT_CONFIG, overrides: dict | None = 
     policy_file = read_yaml(sources["policy_config"])
     policy_values = merge(policy_file["acados_nmpc_policy"], cfg.get("policy_overrides", {}))
     policy = resolve_policy(policy_values, environment, dt)
+    if not policy["human_motion"]["enabled"] and schedule.strategy != "follow":
+        raise ValueError("Reactive human_motion.enabled=false requires follow")
     try:
         from ..baselines.random_policy import RandomPolicyCfg, resolve_random_policy_cfg
     except ImportError:

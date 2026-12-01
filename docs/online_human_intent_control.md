@@ -815,3 +815,42 @@ strong 全程球/估计 MAE 分别上升 18.5% / 15.8%。因此提升下限对�
 ```bash
 python3 -B online_human_intent_control/results/raw_velocity_500_alpha03_20261119_001/comparison/analyze_results.py
 ```
+
+## Reactive 与 measured NMPC 的四组对照
+
+在仓库根目录、Isaac Sim Python 环境中运行以下入口。默认输出为
+`online_human_intent_control/results/reactive_follow_500_20261201_001/`，
+用 `--output` 指定其他实验目录。
+
+```bash
+python -m online_human_intent_control.reactive_suite --stage validate
+python -m online_human_intent_control.reactive_suite --stage all
+python -m online_human_intent_control.reactive_suite --stage runs --resume --retry-failed
+python -m online_human_intent_control.reactive_suite --stage report
+```
+
+每种估计器（5 s window average、连续贝叶斯 response）与权重（full、raw）组合内，
+比较 `policy_overrides.human_motion.enabled=false` 的 reactive 控制器与取 true 的 measured 控制器。
+这个参数控制 NMPC 和四步延迟预测器对当前人端速度的使用。实际人行为及转移后送给估计器的人速度均保留。
+按组使用 weak、middle、strong 三种行为以及 500 个首回合，时限 30 s、60 Hz、seed 2026。
+四种 reactive 组合和 measured + window average + raw 新跑，另外三种 measured 组合引用冻结归档。
+
+window average 以每次转移后的球位置发布窗口均值，积满 300 帧后滑动。full/raw 窗口组额外记录
+`window_count`、`window_mean`、`window_variance`、`window_std`，时间为同帧 `estimate_time_s`。
+动作前使用的方差为 `policy_velocity_weight_window_variance`。窗内方差采用总体方差，单样本为零，
+仅吸收实际观测，不除以样本数估算均值标准误。贝叶斯组使用目标的边缘后验方差。
+两种 raw 均采用 `0.3 + 0.7 * clip((1 - variance / (0.7²/12)) / 0.6, 0, 1)`
+作为目标权重，首次 follow 使用 0.3，此后按 0.75 s 平滑实际权重。
+首步沿用悬停，第二步即可跟随。
+
+套件依次启动一个 Isaac 实例，保存每组配置、逐步轨迹、输入哈希、命令和估计时序审计。
+恢复时验证冻结配置、源码和已完成归档。失败组在显式重试时创建新的 attempt。
+报告读取 24 个单元的首回合，在每档、每种估计器与权重下给出 reactive 减 measured 的误差与成功率差值，
+并给出两种控制器下的 raw 减 full、以及两者的差中差。使用各单元独立整回合 bootstrap，
+保留早停的有效前缀、终止原因及求解回退。比较产物见运行目录下的 `comparison/report_zh.md`。
+
+本次评估完成于 2026-12-01。新跑的 7,500 个首回合全部达到 30 s，零提前终止、零求解回退。
+与相同估计器及权重的 measured 对照相比，reactive + 窗口均值在六个组合中的球全程 MAE
+降低 8.00–8.80 cm。reactive + 贝叶斯 raw 在三档取得 2.064、1.898、2.086 cm 的球 MAE。
+窗口 raw 在全部有效 follow 步请求权重 1，实际权重均在约 1.48 s 达到 0.9。
+详见[本轮中文报告](../online_human_intent_control/results/reactive_follow_500_20261201_001/comparison/report_zh.md)及[整回合差值区间](../online_human_intent_control/results/reactive_follow_500_20261201_001/comparison/contrasts.csv)。

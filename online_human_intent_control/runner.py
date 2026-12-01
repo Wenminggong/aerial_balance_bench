@@ -213,6 +213,11 @@ def run_experiment(resolved: dict, directory: Path, *, headless: bool, known_goa
                    "step_dt": env.step_dt, "observation_fields": list(fields),
                    "episode_length_s": env_cfg.episode_length_s, "num_envs": env.num_envs,
                    "hover": asdict(hover.cfg) if hover is not None else None, "source_config": resolved["sources"],
+                   "human_motion_measurement_source": ('extras["human_motion"]["velocity_z"]'
+                       if resolved["policy"]["human_motion"]["enabled"] else None),
+                   "weight_variance_source": ("window_position_population_variance"
+                       if resolved["experiment"]["estimator"]["method"] == "window_average"
+                       else "posterior_goal_variance") if getattr(policy, "weight_scheduler", None) else None,
                    "known_goal": known_goal, "estimator_used": not known_goal,
                    "missing_estimate_reason": "not applicable: true target supplied directly" if known_goal else None,
                    "timing": "Batch wall time; decision = policy.act + estimator update; excludes physics and logging",

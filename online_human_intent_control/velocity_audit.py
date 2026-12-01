@@ -24,6 +24,22 @@ def close(a, b, name, atol=1e-6):
         raise AssertionError(f'{name}: {np.max(np.abs(a-b))}')
 
 
+def window_reference(positions, episodes, width):
+    """Independent prefix-sum replay, restarting at each environment's episode boundary."""
+    p = np.asarray(positions, dtype=np.float64)
+    index = np.arange(len(p))[:, None]
+    new_episode = np.ones_like(episodes, dtype=bool)
+    new_episode[1:] = episodes[1:] != episodes[:-1]
+    start = np.maximum.accumulate(np.where(new_episode, index, 0), axis=0)
+    start = np.maximum(start, index + 1 - width)
+    count = index + 1 - start
+    def rolling(values):
+        prefix = np.vstack((np.zeros(p.shape[1]), np.cumsum(values, axis=0)))
+        return (prefix[1:] - np.take_along_axis(prefix, start, axis=0)) / count
+    mean = rolling(p)
+    return count, mean, np.maximum(rolling(p*p) - mean**2, 0)
+
+
 def audit_velocity_archive(directory: Path):
     with np.load(directory/'rollout.npz',allow_pickle=False) as archive:
         a={k:archive[k] for k in archive.files}
@@ -63,11 +79,30 @@ def audit_velocity_archive(directory: Path):
     else:
         close(command,a['step_delayed_command_z'],'zero-delay execution')
     close(a['policy_estimate'][1:][same],a['estimate'][:-1][same],'estimate lag')
-    covariance=a['posterior_covariance'][:-1,:,0,0]
-    close(a['policy_velocity_weight_goal_variance'][1:][same],np.maximum(covariance,0)[same],'posterior variance lag',1e-12)
-    close(a['policy_velocity_weight_quantiles'][1:][same],a['posterior_quantiles'][:-1][same],'quantile lag',1e-12)
+    if cfg['experiment']['estimator']['method'] == 'window_average':
+        width = int(np.ceil(cfg['estimator_spec']['seconds']/dt - 1e-9))
+        counts, mean, empirical = window_reference(a['step_pb'], episode, width)
+        np.testing.assert_array_equal(counts, a['window_count'])
+        close(mean, a['window_mean'], 'window mean', 1e-11)
+        close(np.clip(mean,0,.7), a['estimate'], 'window published estimate', 1e-11)
+        close(empirical, a['window_variance'], 'window population variance', 1e-11)
+        close(a['window_std']**2, empirical, 'window standard deviation', 1e-11)
+        variance = a['policy_velocity_weight_window_variance']
+        close(variance[1:][same], empirical[:-1][same], 'window variance lag', 1e-11)
+    else:
+        variance = a['policy_velocity_weight_goal_variance']
+        covariance=a['posterior_covariance'][:-1,:,0,0]
+        close(variance[1:][same],np.maximum(covariance,0)[same],'posterior variance lag',1e-12)
+        close(a['policy_velocity_weight_quantiles'][1:][same],a['posterior_quantiles'][:-1][same],'quantile lag',1e-12)
+    if 'acados_nmpc_human_velocity_z_used' in a:
+        measured = cfg['policy']['human_motion']['enabled']
+        expected_human = a['current_human_velocity'] if measured else np.zeros_like(command)
+        for field in ('acados_nmpc_human_velocity_z_used','policy_predictor_human_velocity_z_used'):
+            np.testing.assert_array_equal(a[field], expected_human.reshape(command.shape))
+        meta = yaml.safe_load((directory/'resolved_run.yaml').read_text())
+        assert meta['parameter_dimension'] == (6 if measured else 5)
+        assert ('human_vel_z' in meta['parameter_fields']) == measured
     close(a['policy_velocity_weight_estimate_time_s'][1:][same],a['estimate_time_s'][:-1][same],'timestamp lag',1e-12)
-    variance=a['policy_velocity_weight_goal_variance']
     raw=np.clip(1-variance/(.7**2/12),0,1)
     close(raw,a['policy_velocity_weight_raw_confidence'],'raw score',1e-12)
     calibrated = np.full_like(raw, np.nan)

@@ -52,7 +52,9 @@ class RolloutRecorder:
         for key, value in values.items():
             extra = self.profile == "weighted" and (
                 key.startswith(("velocity_weight_", "policy_velocity_weight_"))
-                or key in ("posterior_quantiles", "posterior_covariance", "policy_estimate"))
+                or key in ("posterior_quantiles", "posterior_covariance", "policy_estimate",
+                           "window_variance", "window_mean", "window_std", "window_count",
+                           "acados_nmpc_human_velocity_z_used", "policy_predictor_human_velocity_z_used"))
             if self.profile in ("compact", "weighted") and key not in self.COMPACT_FIELDS and not extra:
                 continue
             value = np.asarray(value)

@@ -131,9 +131,14 @@ class VelocityWeightScheduler:
         if (var.shape != (self.size,) or quantiles.shape != (self.size, 7)
                 or np.any(np.diff(quantiles, axis=1) < -1e-10) or not np.isfinite(time_s).all()):
             raise ValueError("Invalid posterior summary shape/values")
+        self.publish_variance(var, time_s)
+        self.quantiles[:] = quantiles
+
+    def publish_variance(self, var, time_s):
+        if np.shape(var) != (self.size,) or not np.isfinite(time_s).all():
+            raise ValueError("Invalid variance summary or timestamp")
         self.score[:] = raw_confidence(var)
         self.variance[:] = np.maximum(var, 0)
-        self.quantiles[:] = quantiles
         self.estimate_time[:] = time_s
         if self.calibration:
             self.confidence[:] = self.calibration(self.score)

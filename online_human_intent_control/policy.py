@@ -10,9 +10,11 @@ import torch
 
 try:
     from ..baselines.base_policy import BasePolicy, BasePolicyCfg
+    from ..refine_offline_human_intent_estimation.methods.position import RollingMean, steps
     from ..refine_offline_human_intent_estimation.registry import create
 except ImportError:
     from baselines.base_policy import BasePolicy, BasePolicyCfg
+    from refine_offline_human_intent_estimation.methods.position import RollingMean, steps
     from refine_offline_human_intent_estimation.registry import create
 
 from .observations import ObservationAdapter, current_human_extras, numpy_copy
@@ -47,6 +49,9 @@ class OnlineIntentPolicy(BasePolicy):
         self.act_wall_time = 0.0
         self.weight_scheduler = (VelocityWeightScheduler(velocity_weighting, self.num_envs, step_dt)
                                  if velocity_weighting is not None else None)
+        self.window_squares = None
+        if method == "window_average" and self.weight_scheduler is not None:
+            self.window_squares = RollingMean(steps(spec["seconds"], step_dt), self.num_envs)
         self.audit_enabled = velocity_weighting is not None and velocity_weighting.audit
         self.audit_summary = {"steps": 0, "max_command_error": 0., "max_delay_error": 0.,
                               "history_preserved": True, "enabled": self.audit_enabled}
@@ -62,6 +67,8 @@ class OnlineIntentPolicy(BasePolicy):
         self.estimator.reset(numpy_ids)
         self.scheduler.reset(numpy_ids)
         self.reference[ids] = 0.
+        if self.window_squares is not None:
+            self.window_squares.reset(numpy_ids)
         if self.weight_scheduler is not None:
             self.weight_scheduler.reset(numpy_ids)
 
@@ -77,9 +84,11 @@ class OnlineIntentPolicy(BasePolicy):
         target, mask = self.scheduler.reference(before[:, 0])
         self.robot_observation = self.adapter.robot_observation(safe, target)
         self.reference.copy_(torch.as_tensor(target, dtype=torch.float32, device=self.device))
-        if not isinstance(extras, dict) or "human_motion" not in extras:
-            raise ValueError("Current measured human_motion.velocity_z is required")
-        clean_extras = current_human_extras(extras["human_motion"]["velocity_z"])
+        clean_extras = None
+        if self.nmpc.cfg.human_motion.enabled:
+            if not isinstance(extras, dict) or "human_motion" not in extras:
+                raise ValueError("Current measured human_motion.velocity_z is required")
+            clean_extras = current_human_extras(extras["human_motion"]["velocity_z"])
         # Draw the full batch every step; unused hover candidates never enter NMPC history.
         external = self.hover.act(safe)
         weight_args = {}
@@ -124,14 +133,27 @@ class OnlineIntentPolicy(BasePolicy):
         if not np.isfinite(estimate.raw).all():
             raise ValueError("Estimator produced nonfinite raw values")
         self.scheduler.publish(estimate.estimate)
-        if self.weight_scheduler is not None:
+        timestamp = self.scheduler.steps * self.step_dt
+        window_diagnostics = {}
+        if self.window_squares is not None:
+            second = self.window_squares.update(sample.pb_after**2, sample.active)
+            variance = second - np.square(estimate.raw)
+            self.weight_diagnostics = {"window_variance": variance}
+            self.weight_scheduler.publish_variance(variance, timestamp)
+            window_diagnostics = {
+                "window_count": np.minimum(self.window_squares.count, len(self.window_squares.buffer)),
+                "window_mean": estimate.raw.copy(), "window_variance": self.weight_scheduler.variance.copy(),
+                "window_std": np.sqrt(self.weight_scheduler.variance),
+            }
+        elif self.weight_scheduler is not None:
             self.weight_diagnostics = estimate.diagnostics
-            self.weight_scheduler.publish(estimate.diagnostics, self.scheduler.steps*self.step_dt)
+            self.weight_scheduler.publish(estimate.diagnostics, timestamp)
         self.pending_before = None
         elapsed = time.perf_counter() - started
         result = {"estimate": estimate.estimate.copy(), "estimate_raw": estimate.raw.copy(),
                   "estimate_time_s": self.scheduler.steps * self.step_dt,
                   "estimator_wall_time": np.full(self.num_envs, elapsed)}
+        result.update(window_diagnostics)
         result.update({"posterior_" + key: np.asarray(value).copy()
                        for key, value in estimate.diagnostics.items()
                        if key in ("quantiles", "statistics", "mean", "covariance")})
@@ -166,8 +188,13 @@ class OnlineIntentPolicy(BasePolicy):
                            "time_s": self.scheduler.steps * self.step_dt}.items():
             state["policy_" + key] = torch.as_tensor(value.copy(), device=self.device, dtype=torch.float32)
         if self.weight_scheduler is not None:
+            weight_state = self.weight_scheduler.state()
+            if self.window_squares is not None:
+                weight_state["window_variance"] = weight_state.pop("goal_variance")
+                weight_state["window_std"] = weight_state.pop("goal_std")
+                del weight_state["quantiles"], weight_state["width90"]
             state.update({"policy_velocity_weight_" + key: torch.as_tensor(value, device=self.device)
-                          for key, value in self.weight_scheduler.state().items()})
+                          for key, value in weight_state.items()})
         if self.audit_enabled and self.audit_expected is not None:
             state["policy_velocity_weight_queue_before"] = self.audit_queue_before
             state["policy_velocity_weight_queue_after"] = self.audit_queue_after

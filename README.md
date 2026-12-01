@@ -529,6 +529,12 @@ groups. Compared with `alpha_min=0.0`, weak improves while middle/strong ball
 errors increase; the detailed report retains this tradeoff and independent
 bootstrap intervals. These are single-seed results.
 
+The [reactive/measured NMPC comparison](docs/online_human_intent_control.md#reactive-与-measured-nmpc-的四组对照)
+crosses window-average and Bayesian follow with full and uncertainty-based velocity weights.
+Run `python -m online_human_intent_control.reactive_suite --stage validate` to check the
+500-episode protocol and historical sources, or use `--stage all` to run and report all 15 new cells.
+The [completed comparison](online_human_intent_control/results/reactive_follow_500_20261201_001/comparison/report_zh.md) covers 7,500 new and 4,500 archived episodes.
+
 The acados objective weights can be tuned sequentially with one rollout per
 invocation. The workflow fixes the mixed environment and `N=30`, records a
 SHA256-pinned recoverable session, and only permits stage/terminal objective
