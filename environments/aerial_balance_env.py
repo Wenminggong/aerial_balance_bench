@@ -485,6 +485,7 @@ class AerialBalanceEnv(DirectRLEnv):
         return -self.drone_rope_plank.data.joint_pos[:, self.holder_plank_joint_ids[0]]
 
     def _compute_ball_position(self, theta: torch.Tensor) -> torch.Tensor:
+        """Project the ball center onto the beam axis, increasing toward the human."""
         ball_pos = self.ball.data.root_pos_w - self.scene.env_origins
         holder_pos = self.drone_rope_plank.data.body_pos_w[:, self.holder_body_ids[0]] - self.scene.env_origins
 
@@ -493,9 +494,9 @@ class AerialBalanceEnv(DirectRLEnv):
         ball_position = (
             self.cfg.plank_length
             + self.cfg.r_holder
-            - (rel_x / torch.cos(theta))
+            - rel_x * torch.cos(theta)
+            + rel_z * torch.sin(theta)
             - self.cfg.plank_slide_length
-            + (rel_z - torch.tan(theta) * rel_x) * torch.sin(theta)
             - self.cfg.beam_block_offset
         )
         return ball_position
@@ -588,6 +589,13 @@ class AerialBalanceEnv(DirectRLEnv):
         extras.update(self.robustness.get_state())
         if hasattr(self.task, "get_task_info"):
             extras.update(self.task.get_task_info())
+        # Opt-in transition logging. Capture before autoreset without changing
+        # policy observations or imposing this allocation on existing runners.
+        if getattr(self, "capture_transition_observation", False):
+            extras["transition_observation"] = torch.stack(
+                [self.pb, self.vb, self.ab, self.theta, self.omega, self.alpha,
+                 self.drz, self.vrz, self.arz, pg, command["last_action"].squeeze(-1)], dim=-1
+            )
         # ``step()`` performs autoreset after this dictionary is created.  The
         # command/task providers expose live buffers, so clone tensors here to
         # keep terminal transition metadata tied to the episode that ended.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline human-velocity hold and delay-prediction diagnostics from acados rollouts."""
+"""Offline human-velocity forecasts and delay-prediction diagnostics from acados rollouts."""
 from __future__ import annotations
 
 import argparse
@@ -57,6 +57,12 @@ def analyze_run(directory: Path) -> dict:
         post = data["step_human_vel_z"]
         pre = np.full_like(post, np.nan)
         pre[1:] = np.where(done[:-1], np.nan, post[:-1])
+        enabled = bool(metadata["human_motion_enabled"])
+        method = metadata.get("human_motion_method", "measured_velocity" if enabled else "reactive")
+        result["human_motion_method"] = method
+        if enabled and "policy_human_velocity_measurement_z" in data:
+            # Fresh policy-side measurements also cover first/reset observations.
+            pre = data["policy_human_velocity_measurement_z"]
         result["constant_velocity_hold_error"] = {}
         for h in sorted(set([delay, delay + int(metadata["effective_horizon"])])):
             if h >= len(done):
@@ -65,11 +71,32 @@ def analyze_run(directory: Path) -> dict:
             length = len(valid)
             result["constant_velocity_hold_error"][str(h)] = error_metrics(pre[:length] - pre[h:], valid)
         used = data["acados_nmpc_human_velocity_z_used"]
-        enabled = bool(metadata["human_motion_enabled"])
-        if enabled:
+        if method == "measured_velocity":
             result["measurement_alignment"] = error_metrics(used - pre, np.ones_like(done))
-        else:
+        elif not enabled:
             result["measurement_alignment"] = {"disabled_used_max_abs": float(np.max(np.abs(used)))}
+        else:
+            result["current_velocity_estimation_error"] = error_metrics(used - pre, np.ones_like(done))
+        if "policy_human_velocity_preview" in data:
+            forecast = data["policy_human_velocity_preview"]
+            result["human_velocity_forecast_error"] = {}
+            result["human_preview_discretization"] = metadata.get("human_preview_discretization")
+            for h in range(min(forecast.shape[-1], len(done))):
+                valid = uninterrupted_pairs(done, h)
+                result["human_velocity_forecast_error"][str(h)] = error_metrics(forecast[:len(valid), :, h] - pre[h:], valid)
+            if method == "oracle_sine" and "step_human_target_vel_z" in data:
+                target = data["step_human_target_vel_z"]
+                command_pre = np.full_like(target, np.nan)
+                command_pre[1:] = np.where(done[:-1], np.nan, target[:-1])
+                result["oracle_command_forecast_error"] = {}
+                for h in range(min(forecast.shape[-1], len(done))):
+                    valid = uninterrupted_pairs(done, h)
+                    result["oracle_command_forecast_error"][str(h)] = error_metrics(
+                        forecast[:len(valid), :, h] - command_pre[h:], valid)
+                result["sine_command_tracking_error"] = error_metrics(post - target, np.ones_like(done))
+        if "policy_arj_fallback" in data:
+            result["arj_fallback_steps"] = int(data["policy_arj_fallback"].sum())
+            result["arj_fallback_rate"] = float(data["policy_arj_fallback"].mean())
         result["max_abs_action"] = float(np.max(np.abs(data["actions"])))
         result["terminal_transitions"] = int(done.sum())
         result["human_velocity_rms"] = float(np.sqrt(np.mean(post ** 2)))

@@ -1,0 +1,38 @@
+# Pure sine velocity commands; actual hand motion is measured independently.
+# Short zero-action smoke run, also usable as a baseline's --env_config.
+task_name: target_position
+interface_name: velocity
+env:
+  seed: 2025
+  num_envs: 2
+  episode_length_s: 2.0
+  device: cuda:0
+target_position_task:
+  random_goal: false
+  fixed_goal_position: 0.35
+  ball_position_min: 0.25
+  ball_position_max: 0.45
+  min_initial_goal_distance: 0.05
+velocity_interface:
+  max_acc: 0.5
+  max_velocity: 0.0
+robustness:
+  enabled: true
+  external_disturbance_enabled: true
+  human_behavior_type: sine
+  human_sine_velocity_amplitude_range: [0.01, 0.03]  # m/s
+  human_sine_period_s_range: [2.0, 6.0]              # s
+  human_sine_phase_rad_range: [0.0, 0.0]            # rad; e.g. [-3.14159, 3.14159] to randomize
+  human_vel_max_acc: 0.5  # Must cover 2*pi*amplitude_max/period_min; no clipping.
+  # PID, OU, and recentering settings do not contribute in sine mode.
+target_position_evaluator:
+  episode_length_s: 2.0
+  num_eval_episodes: 2
+runner:
+  target_episodes: 2
+  max_steps: 121
+  render: false
+  save_rollout: true
+logging:
+  root_dir: logs/human_behavior
+  run_name: human_sine

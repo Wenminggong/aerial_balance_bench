@@ -23,6 +23,8 @@ PACKAGE_PARENT = PROJECT_ROOT.parent
 if str(PACKAGE_PARENT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_PARENT))
 
+from aerial_balance_bench.human_prediction_impact.execution_progress import report_progress as _hpi_progress
+
 DEFAULT_RUN_CONFIG = (
     PROJECT_ROOT / "baselines" / "configs" / "acados_nmpc_unified_tracking_eval.yaml"
 )
@@ -84,8 +86,10 @@ _launch_env = _read_yaml_safely(_launch_env_path)
 _yaml_device = _launch_env.get("env", {}).get("device")
 if _yaml_device is not None and not _cli_option_present("--device"):
     args_cli.device = _yaml_device
+_hpi_progress("app_start")
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
+_hpi_progress("imports")
 
 
 import gymnasium as gym
@@ -425,22 +429,38 @@ def _timing_summary(values: np.ndarray, deadline_s: float) -> dict[str, float]:
     }
 
 
-def _policy_extras(infos: dict[str, Any], base_env: Any, human_motion_enabled: bool) -> dict[str, Any]:
+def _validate_human_preview_environment(policy_cfg: Any, env_cfg: Any) -> None:
+    if (policy_cfg.human_motion.enabled
+            and getattr(policy_cfg.human_motion, "method", "measured_velocity") == "oracle_sine"
+            and str(env_cfg.robustness.human_behavior_type).strip().lower() != "sine"):
+        raise ValueError("human_motion.method=oracle_sine requires robustness.human_behavior_type=sine.")
+
+
+def _policy_extras(infos: dict[str, Any], base_env: Any, human_motion_enabled: bool,
+                   *, method: str = "measured_velocity", preview_offsets_s: Any = None) -> dict[str, Any]:
     """Pair current observations with current measurements, including after autoreset."""
     extras = dict(infos)
     if human_motion_enabled:
         extras["human_motion"] = {
             "velocity_z": base_env.robustness.get_state()["human_vel_z"].detach().clone()
         }
+        if method == "oracle_sine":
+            if preview_offsets_s is None:
+                raise ValueError("Oracle requires policy preview offsets.")
+            extras["human_motion"]["velocity_command_preview"] = (
+                base_env.robustness.get_human_velocity_command_preview(preview_offsets_s)
+            )
+            extras["human_motion"]["preview_offsets_s"] = preview_offsets_s.detach().clone()
     return extras
 
 
 def main():
+    _hpi_progress("configuration")
     run_path = Path(args_cli.config).expanduser().resolve()
     run_cfg = _load_yaml(run_path)
     _validate_known_keys(
         run_cfg,
-        {"env_config", "policy_config", "policy_overrides", "seed", "runner", "logging"},
+        {"env_config", "policy_config", "policy_overrides", "seed", "runner", "logging", "human_prediction_impact"},
         "run config",
     )
     _validate_known_keys(
@@ -476,6 +496,7 @@ def main():
     np.random.seed(seed)
     torch.manual_seed(seed)
     env_cfg = _build_env_cfg(env_data, seed)
+    _validate_human_preview_environment(policy_cfg, env_cfg)
     runner_cfg = run_cfg.get("runner", {})
     stop_on_target_episodes = bool(runner_cfg.get("stop_on_target_episodes", True))
     target_episodes = max(
@@ -495,6 +516,7 @@ def main():
     env = None
     policy = None
     try:
+        _hpi_progress("environment")
         env = AerialBalanceEnv(cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
         if args_cli.video:
             env = gym.wrappers.RecordVideo(
@@ -509,6 +531,7 @@ def main():
         fields = tuple(base_env.observation_fields)
         if fields[: len(LEGACY_OBSERVATION_FIELDS)] != LEGACY_OBSERVATION_FIELDS:
             raise ValueError("Unified raw observation changed its legacy 11-D prefix.")
+        _hpi_progress("policy")
         policy = AcadosNMPCPolicy(
             policy_cfg,
             base_env.num_envs,
@@ -517,6 +540,7 @@ def main():
             raw_observation_fields=fields,
         )
         metadata = policy.get_resolved_metadata()
+        _hpi_progress("ready")
         save_yaml(
             {
                 "seed": seed,
@@ -542,6 +566,20 @@ def main():
             },
             output_dir / "resolved_run.yaml",
         )
+
+        if run_cfg.get("human_prediction_impact") is not None:
+            from aerial_balance_bench.human_prediction_impact.runtime import run_compact
+
+            run_compact(
+                env, policy, seed, output_dir, run_cfg["human_prediction_impact"],
+                lambda infos: _policy_extras(
+                    infos, base_env, policy_cfg.human_motion.enabled,
+                    method=policy.human_motion_method,
+                    preview_offsets_s=(policy.human_velocity_preview_offsets_s
+                                       if policy.human_motion_method == "oracle_sine" else None),
+                ),
+            )
+            return
 
         observations, infos = env.reset()
         policy.reset()
@@ -574,7 +612,12 @@ def main():
             started = time.perf_counter()
             with torch.no_grad():
                 actions = policy.act(
-                    observations, _policy_extras(infos, base_env, policy_cfg.human_motion.enabled)
+                    observations, _policy_extras(
+                        infos, base_env, policy_cfg.human_motion.enabled,
+                        method=policy.human_motion_method,
+                        preview_offsets_s=(policy.human_velocity_preview_offsets_s
+                                           if policy.human_motion_method == "oracle_sine" else None),
+                    )
                 )
             act_time_records.append(time.perf_counter() - started)
             state = _collect_tensor_fields(policy.get_state())
@@ -643,6 +686,7 @@ def main():
             "interface_name": env_cfg.interface_name,
             "policy_name": policy_cfg.name,
             "human_motion_enabled": policy_cfg.human_motion.enabled,
+            "human_motion_method": policy.human_motion_method,
             "mean_reward": float(np.mean(rewards_np)) if rewards_np.size else float("nan"),
             **_timing_summary(act_times, float(base_env.step_dt)),
             "solver_success_rate": float(np.mean(successes)) if successes.size else float("nan"),
@@ -663,6 +707,7 @@ def main():
         print(f"[INFO] acados NMPC unified rollout finished: {output_dir}")
         print(f"[INFO] Summary: {summary}")
     finally:
+        _hpi_progress("shutdown")
         if policy is not None:
             policy.close()
         if env is not None:

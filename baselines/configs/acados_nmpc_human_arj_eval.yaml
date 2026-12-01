@@ -1,0 +1,27 @@
+# Same controller and plant as the Oracle example; only the human preview differs.
+env_config: environments/configs/unified_tracking_human_sine.yaml
+policy_config: baselines/configs/acados_nmpc_unified.yaml
+seed: 666
+policy_overrides:
+  human_motion:
+    enabled: true
+    method: augment_random_jerk
+    arj:
+      # 60 Hz, low-noise simulation; see docs/arj_parameter_calibration.md.
+      # Q is a discrete variance per update; arrays follow the documented state order.
+      lambda_j: 1.0  # s^-1
+      alpha: 0.001
+      beta: 2.0
+      kappa: 0.0
+      process_covariance_diag: [1.0e-5, 1.0e-3, 1.0e-5, 1.0e-8, 1.0e-6, 1.0e-2]
+      measurement_covariance_diag: [1.0e-6, 1.0e-4, 1.0e-6, 1.0e-2, 1.0e-6]
+      initial_covariance_diag: [1.0e-5, 1.0e-3, 1.0e-5, 1.0e-6, 1.0e-1, 1.0e-1]
+runner:
+  target_episodes: 16
+  max_steps: null
+  stop_on_target_episodes: true
+  render: false
+  save_rollout: true
+logging:
+  root_dir: logs/human_drone_collaboration/human_prediction_comparison
+  run_name: human_arj

@@ -16,6 +16,14 @@ The benchmark provides:
 
 ## Contents
 
+For the 300-environment, 20-second human-prediction study, see
+[Human prediction impact](human_prediction_impact/README.md). Run the complete
+study with `bash human_prediction_impact/run_all.sh`, or inspect its 64 evaluations
+without starting Isaac using `bash human_prediction_impact/run_all.sh --dry-run`.
+For the 36 evaluations of the delay × response grid at NMPC horizon 30, use
+`bash human_prediction_impact/run_delay_tau_grid.sh`. The same `--dry-run`,
+`--skip-preflight`, and `--resume` options are available.
+
 - [Overview](#overview)
 - [Benchmark Design](#benchmark-design)
 - [User Guide](#user-guide)
@@ -98,6 +106,13 @@ By default, the policy observation is the unchanged 11-D tensor returned under `
 | `arz` | Drone vertical acceleration |
 | `pg` | Desired ball position, fixed for target-position balancing and time-varying for tracking |
 | `a_prev` | Previous high-level action |
+
+`pb` is the projection of the ball center onto the beam axis, increasing toward the human:
+`pb = C - rel_x * cos(theta) + rel_z * sin(theta)`, where `(rel_x, rel_z)` is the
+ball-center displacement from the holder and
+`C = plank_length + r_holder - plank_slide_length - beam_block_offset`.
+This coordinate is invariant to displacement normal to the beam. `vb` and `ab`
+are computed by successive finite differences of `pb` at the control timestep.
 
 All tasks share this legacy observation prefix. The index constants are available in `baselines/base_policy.py` as `ObservationIndex`.
 
@@ -206,17 +221,30 @@ Robustness settings are configured under `robustness` in the environment YAML fi
 | Low-level gain variation | `controller_gain_variation_enabled`, `controller_gain_range` | Tests sensitivity to imperfect command tracking by the drone controller. |
 | Action delay | `action_delay_enabled`, `delay_step`, `delay_step_choices` | Inserts a fixed or reset-time randomized command delay between high-level output and executed command. |
 | Velocity response | `velocity_response_enabled`, target ranges, sim scalars, and noise parameters | Uses a feed-forward lead-lag command so the existing velocity loop approximates a configured final first-order response; supports no noise, Gaussian noise, or OU noise. |
-| Human endpoint motion | `external_disturbance_enabled`, `human_behavior_type`, human/OU parameters | Cooperative CPID, random-walk, or disturbed vertical hand motion with recentering and acceleration limits. |
+| Human endpoint motion | `external_disturbance_enabled`, `human_behavior_type`, human/OU/sine parameters | Composite cooperative, random-walk or disturbed motion; independent sine velocity commands with future command preview. |
 
 The [human behavior model](docs/human_behavior_model.md) replaces the historical
 pure OU endpoint disturbance. Existing YAML remains loadable and defaults to
 `random-walk`, but active-disturbance trajectories now follow the new protocol.
-All three human modes use `external_disturbance_ou_theta_range`,
+The three composite human modes use `external_disturbance_ou_theta_range`,
 `external_disturbance_ou_sigma_range`, `external_disturbance_ou_mu`, and
 `external_disturbance_ou_clip`; the former disturbed-only scalar inputs are deprecated
 and ignored.
 Measured hand velocity and behavior diagnostics are available in step extras and
 evaluation rollouts without changing the policy observation or benchmark metrics.
+
+`human_behavior_type: sine` samples velocity amplitude, period and initial phase
+independently per environment on reset, using `human_sine_velocity_amplitude_range`
+(m/s), `human_sine_period_s_range` (s), and `human_sine_phase_rad_range` (rad).
+It submits a pure sine sampled at physics-substep right endpoints through the
+existing joint drive, without PID, OU, recentering or waveform clipping. Parameter
+ranges exceeding `human_vel_max_acc` are rejected. The default phase is zero;
+nonzero initial phases can produce startup tracking transients.
+`env.robustness.get_human_velocity_command_preview(offsets_s)` returns future
+command samples without advancing the environment. This is command preview,
+not a guarantee of future measured hand velocity. Controllers opt in explicitly;
+the acados Oracle method uses this interface. See the [sine configuration](environments/configs/human_sine_eval.yaml)
+and [timing, bounds and preview contract](docs/human_behavior_model.md#sine-velocity-commands-and-privileged-preview).
 
 An empty `delay_step_choices` keeps the legacy fixed `delay_step` behavior. A
 non-empty list takes precedence and samples one delay uniformly and independently
@@ -450,6 +478,31 @@ An optional `acados_nmpc_policy.human_motion.enabled` switch shares the current
 measured human endpoint velocity between the delay predictor and every NMPC
 stage. It defaults to `false` (reactive baseline); see the
 [human velocity model and paired evaluation commands](docs/acados_unified_nmpc.md#15-实测人速度的常值预测控制).
+
+With human motion enabled, `human_motion.method` additionally supports
+`augment_random_jerk` (a causal six-state UKF) and `oracle_sine` (privileged sine
+**command** preview). The default remains `measured_velocity`. Both new methods
+share one control-step velocity sequence across delay compensation and NMPC,
+with the OCP starting at offset `D`. They do not change policy observations or
+the solver formulation. Oracle commands can differ from actual hand velocity.
+
+```bash
+python scripts/acados_nmpc_unified_eval.py \
+  --config baselines/configs/acados_nmpc_human_arj_eval.yaml \
+  --num_envs 2 --episodes 2 --headless
+python scripts/acados_nmpc_unified_eval.py \
+  --config baselines/configs/acados_nmpc_human_oracle_eval.yaml \
+  --num_envs 2 --episodes 2 --headless
+```
+
+Both examples use [the unified sine-human environment](environments/configs/unified_tracking_human_sine.yaml).
+Pass that same file with `--env_config` to the existing reactive/measured run
+configs for a paired comparison. ARJ also supports the other human behaviors;
+Oracle requires sine. Use a new `--run_name` for repeat runs. See
+[ARJ/Oracle configuration, timing, and logs](docs/acados_unified_nmpc.md#16-arj-与正弦命令-oracle).
+ARJ defaults now use covariances calibrated for low-noise joint velocity at 60 Hz.
+See [parameter rationale, offline validation, and legacy values](docs/arj_parameter_calibration.md).
+This parameter calibration has not yet been validated in a new Isaac closed-loop run.
 
 The acados objective weights can be tuned sequentially with one rollout per
 invocation. The workflow fixes the mixed environment and `N=30`, records a

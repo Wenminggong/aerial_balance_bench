@@ -11,10 +11,15 @@ historical Human_Drone_Balance project or any drone baseline controller.
 `robustness.enabled && robustness.external_disturbance_enabled` enables human
 motion. Both switches retain their existing meaning as the gate for endpoint
 motion. `human_behavior_type` defaults to `random-walk`; `random` is an alias.
-The other modes are `cooperative` and `disturbed`. Mode names are case-insensitive.
+The other modes are `cooperative`, `disturbed`, and `sine`. Mode names are case-insensitive.
 One mode is selected for the run, with independent parameters per environment,
 resampled only when that environment resets. Runtime mode switching is not
 supported.
+
+`sine` is an independent, opt-in velocity-command generator described below.
+Adding it does not change the three composite modes' equations, default mode,
+random-number consumption, or existing diagnostic values. New sine diagnostic
+fields are zero for the composite modes.
 
 **This replaces the historical pure OU protocol.** Old YAML files remain
 loadable, but active disturbances now include position recentering, acceleration
@@ -73,7 +78,7 @@ The human endpoint uses `-human_cpid_action * max_acc * dt`, hence the **positiv
 `delta_v` accumulation above. The measured beam angle uses the environment's
 existing sign convention; no extra angle or endpoint sign inversion is applied.
 
-All modes use:
+The three composite modes use:
 
 ```text
 gain        = exp(-(e / sigma_d)**2)
@@ -140,7 +145,7 @@ Zero integral times, zero filter time, and equal range endpoints are valid.
 | `human_angle_max_theta_change_deg` | 0.1 | Maximum angle increment per control step, degrees |
 | `human_vel_kp_min/max` | 2 / 5 | Cooperative inner Kp |
 | `human_vel_ti`, `human_vel_td` | 1000, 0 | Inner PID times, s |
-| `human_vel_max_acc` | 0.5 | PID and final command acceleration limit, m/s² |
+| `human_vel_max_acc` | 0.5 | Composite command acceleration limit; sine peak-acceleration validation, m/s² |
 | `human_pos_feedback_sample` | true | Sample recentering parameters on reset |
 | `human_pos_k_base_min/max` | 2 / 4 | Recentring gain, 1/s |
 | `human_pos_deadzone_min/max` | 0.03 / 0.08 | Deadzone, m |
@@ -150,8 +155,8 @@ Zero integral times, zero filter time, and equal range endpoints are valid.
 | `human_ou_enabled` | true | Enable OU contribution |
 | `external_disturbance_ou_mu` | 0 | Shared OU mean, m/s |
 | `external_disturbance_ou_clip` | 0.05 | Shared OU saturation, m/s; zero disables clipping |
-| `external_disturbance_ou_theta_range` | [0.1, 0.3] | All modes: OU rate sampled on reset, 1/s |
-| `external_disturbance_ou_sigma_range` | [0.01, 0.05] | All modes: OU diffusion sampled on reset, (m/s)/sqrt(s) |
+| `external_disturbance_ou_theta_range` | [0.1, 0.3] | Composite modes: OU rate sampled on reset, 1/s |
+| `external_disturbance_ou_sigma_range` | [0.01, 0.05] | Composite modes: OU diffusion sampled on reset, (m/s)/sqrt(s) |
 | `human_behavior_cooperative_wc/wd` | 1 / 0 | Cooperative weights |
 | `human_behavior_random_walk_wc/wd` | 0 / 0 | Random weights |
 | `human_behavior_disturbed_wc` | 0 | Disturbed cooperative weight |
@@ -189,12 +194,91 @@ random draws. Diagnostic fields `human_ou_theta` and `human_ou_sigma` still repo
 the actual sampled values; these log names are independent of the deprecated
 configuration fields with the same names.
 
+## Sine velocity commands and privileged preview
+
+Select `human_behavior_type: sine` to generate an exogenous waveform:
+
+```text
+v_i(t) = A_i * sin(2*pi*t/T_i + phi_i)
+```
+
+Each environment independently samples amplitude, period and initial phase
+uniformly on reset and keeps them until its next reset. Equal bounds fix a
+parameter. The seed and reset sequence reproduce the sampled parameters; a
+partial reset leaves other environments' parameters, clocks and commands intact.
+
+```yaml
+robustness:
+  enabled: true
+  external_disturbance_enabled: true
+  human_behavior_type: sine
+  human_sine_velocity_amplitude_range: [0.01, 0.03]  # m/s
+  human_sine_period_s_range: [2.0, 6.0]              # s
+  human_sine_phase_rad_range: [0.0, 0.0]            # rad
+  human_vel_max_acc: 0.5                            # m/s^2
+```
+
+These are also the defaults of the new range fields. Amplitudes must be
+nonnegative, periods strictly positive, and all ranges finite and ordered
+(also representable by the model's float32 parameter buffers).
+The full range must satisfy `2*pi*A_max/T_min <= human_vel_max_acc`, otherwise
+initialization raises an error. Only sine mode validates these new ranges.
+There is no waveform clipping and no PID, OU, recentering or composite velocity
+ramp contribution in this mode, regardless of those features' settings.
+
+Time starts at zero for each episode. Reset submits `v_i(0)` through the existing
+joint velocity drive; it does not overwrite the measured joint velocity. The
+default phase starts at zero command. A nonzero phase range (for example
+`[-3.14159, 3.14159]`) permits a nonzero initial command and an actuator startup
+transient. The acceleration check bounds the smooth waveform, not the jump
+between episodes or actual physical acceleration.
+
+For physics timestep `h`, the substep advancing from `t_n` to `t_n+h` submits
+`v_i(t_n+h)` before physics and holds that command for the substep. Thus execution
+is a right-endpoint sampled waveform, not a continuously imposed joint velocity.
+An integer physics-step counter determines each clock; the physics timestep must
+remain fixed. The ideal continuous displacement from the initial hand position is
+`A*T/(2*pi) * (cos(phi) - cos(2*pi*t/T + phi))`, whose magnitude is at most
+`A*T/pi`. Use this bound when selecting ranges. Actual motion can have tracking
+error; no position correction is added to hide it.
+
+At a control boundary, request a preview explicitly:
+
+```python
+offsets_s = torch.arange(delay_steps + horizon + 1, device=env.device) * env.step_dt
+commands = env.robustness.get_human_velocity_command_preview(offsets_s)
+# commands.shape == (num_envs, delay_steps + horizon + 1)
+```
+
+The model-level API is `HumanBehaviorModel.preview_velocity_command(offsets_s)`.
+Offsets must be a nonempty, finite, nonnegative, one-dimensional real tensor;
+CPU offsets are accepted for a GPU environment. The result is a new float32 tensor
+on the environment device. Offset zero is the current target, and arbitrary
+offsets, including physics-substep offsets, evaluate the same waveform used for
+execution. A control-step sample is not an interval average: reproducing the
+submitted substep commands requires offsets `h, 2*h, ...`.
+
+Queries neither change state nor consume random numbers. Disabled sine motion
+returns zero; other modes reject preview requests. Preview extrapolates the
+current episode's sampled parameters only. Any reset invalidates that row's
+previous preview; it does not predict the next episode's parameters.
+
+This is **perfect command preview**, not ground truth of future measured joint
+velocity. Both signals and their difference are logged. Preview and sampled
+parameters are not added to policy observations or automatically passed to
+controllers. The acados runner can explicitly select `human_motion.method: oracle_sine`
+to feed control-boundary command samples into the delay predictor and NMPC. It
+holds one sample per control interval, so physical-substep discretization and
+joint tracking errors remain. See [ARJ and Oracle integration](acados_unified_nmpc.md#16-arj-与正弦命令-oracle)
+for the timeline, configuration, and separate command/measurement diagnostics.
+
 ## Lifecycle and measurements
 
 The manager calls `prepare_step` once before the physics loop, then submits
 `advance_substep()` before each `scene.write_data_to_sim()`. After each scene
 update it reads actual joint position, velocity and acceleration. At reset it
-clears selected rows, resamples their parameters, and zeroes their joint command.
+clears selected rows, resamples their parameters, and sets their joint command
+to zero for composite modes or `v_i(0)` for sine mode.
 After the task and physical state are refreshed, both error histories are set
 to the reset error, preventing an artificial first-step derivative pulse.
 Other environments' histories and ramps are untouched. Disabled human dynamics
@@ -206,7 +290,7 @@ measurements, parameters and commands. There is no evaluator metric change.
 
 | Field(s) | Meaning |
 | --- | --- |
-| `human_enabled`, `human_behavior_type_id` | Active flag; 0 cooperative, 1 random-walk, 2 disturbed (configured mode even when disabled) |
+| `human_enabled`, `human_behavior_type_id` | Active flag; 0 cooperative, 1 random-walk, 2 disturbed, 3 sine (configured mode even when disabled) |
 | `human_pos_z`, `human_pos_ref_z` | Joint displacement and default displacement, m |
 | `human_vel_z` | Actual joint velocity at the end of the control step, m/s |
 | `human_acc_z` | Mean actual joint acceleration over that step's physics samples, m/s² |
@@ -219,6 +303,16 @@ measurements, parameters and commands. There is no evaluator metric change.
 | `human_behavior_gain`, `human_behavior_wc/wd`, `human_behavior_sigma_d/e_scale` | Actual behavior parameters and Gaussian gate |
 | `human_pos_k_base/deadzone/corr_tau`, `human_ou_theta/sigma` | Actual per-environment sampled parameters |
 | `human_angle_kp/ti/td`, `human_vel_kp/ti/td/max_acc`, `human_angle_max_theta_change` | Actual PID parameters; logged angle increment is in radians |
+| `human_sine_velocity_amplitude`, `human_sine_period_s`, `human_sine_phase_rad` | Sampled amplitude (m/s), period (s), initial phase (rad) |
+| `human_sine_time_s` | Episode time of the last submitted sine command, s |
+| `human_sine_tracking_error_z` | Actual minus last submitted velocity, m/s; zero for composite or disabled modes |
+
+In sine mode, `human_desired_vel_z` and `human_behavior_target_vel_z` contain the
+prepared control-interval endpoint target. `human_target_vel_z` always contains
+the last submitted physics-substep target. `human_target_acc_z` is the mean
+command acceleration over the prepared control interval, not instantaneous
+analytic acceleration. The sine clock/parameter/error diagnostics are zero when
+disabled; actual measurements remain active.
 
 Slash-separated table entries denote separate fields. The complete field list
 is `HUMAN_STEP_EXTRA_FIELDS` in the pure Torch model module. The old
@@ -248,6 +342,7 @@ From the repository root, in the Isaac Sim / Isaac Lab environment:
 python scripts/zero_action_policy_eval.py --config environments/configs/human_cooperative_eval.yaml --episodes 2 --num_envs 2 --headless
 python scripts/zero_action_policy_eval.py --config environments/configs/human_random_walk_eval.yaml --episodes 2 --num_envs 2 --headless
 python scripts/zero_action_policy_eval.py --config environments/configs/human_disturbed_eval.yaml --episodes 2 --num_envs 2 --headless
+python scripts/zero_action_policy_eval.py --config environments/configs/human_sine_eval.yaml --episodes 2 --num_envs 2 --headless
 python scripts/cpid_policy_eval.py --config baselines/configs/cpid_target_position_eval_delay_free.yaml --env_config environments/configs/human_cooperative_eval.yaml --episodes 2 --num_envs 2 --headless
 ```
 

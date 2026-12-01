@@ -139,6 +139,10 @@ class RobustnessManagerCfg:
     external_disturbance_ou_clip: float = 0.05
     # Human endpoint model. Legacy disturbance configs select random-walk.
     human_behavior_type: str = "random-walk"
+    # Pure sine velocity commands; sampled independently on each environment reset.
+    human_sine_velocity_amplitude_range: tuple[float, float] = (0.01, 0.03)
+    human_sine_period_s_range: tuple[float, float] = (2.0, 6.0)
+    human_sine_phase_rad_range: tuple[float, float] = (0.0, 0.0)
     human_angle_kp_min: float = 0.2
     human_angle_kp_max: float = 0.5
     human_angle_ti_min: float = 1.0
@@ -307,13 +311,21 @@ class RobustnessManager:
         return self._apply_velocity_response(env, command_state)
 
     def prepare_human_step(self, env):
-        """Generate one human velocity ramp from the current task reference."""
+        """Prepare human commands for the next control interval."""
         pg, _ = env.task.get_reference(env.episode_length_buf)
         self.human_behavior.prepare_step(
             env.pb - pg, env.theta,
             env.drone_rope_plank.data.joint_pos[:, env.slider_holder_joint_ids],
             env.step_dt, env.cfg.decimation,
         )
+
+    def get_human_velocity_command_preview(self, offsets_s: torch.Tensor) -> torch.Tensor:
+        """Preview sine commands at offsets from the current episode time.
+
+        Query at control boundaries. Values are target samples, not measured
+        velocities or interval averages; any reset invalidates that row's preview.
+        """
+        return self.human_behavior.preview_velocity_command(offsets_s)
 
     def before_physics_step(self, env):
         """Submit this substep's endpoint target before scene data is written."""

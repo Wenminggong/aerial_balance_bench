@@ -88,8 +88,9 @@ def test_manager_hooks_use_task_error_and_do_not_change_drone_command(interface,
     torch.testing.assert_close(env.control_interface.command_velocity[:, 2], torch.full((2,), 0.12))
 
 
-def test_real_environment_step_snapshots_terminal_values_before_partial_autoreset():
-    env = fake_env()
+@pytest.mark.parametrize("mode", ["cooperative", "sine"])
+def test_real_environment_step_snapshots_terminal_values_before_partial_autoreset(mode):
+    env = fake_env(mode)
     namespace = load_definitions(ROOT / "environments/aerial_balance_env.py", {"step", "_step_extras"},
                                  {"torch": torch}, "AerialBalanceEnv")
     env._step_extras = MethodType(namespace["_step_extras"], env)
@@ -137,6 +138,11 @@ def test_real_environment_step_snapshots_terminal_values_before_partial_autorese
     assert env.robustness.human_behavior.vel[0].item() == 0
     assert env.robustness.human_behavior.vel[1].item() == pytest.approx(0.42)
     assert torch.equal(env.drone_rope_plank.target[1], submitted[-1][1])
+    if mode == "sine":
+        assert infos["step"]["human_sine_time_s"].tolist() == pytest.approx([0.03, 0.03])
+        assert env.robustness.human_behavior.sine_time[:, 0].tolist() == pytest.approx([0.0, 0.03])
+        torch.testing.assert_close(infos["step"]["human_sine_tracking_error_z"],
+                                   infos["step"]["human_vel_z"] - infos["step"]["human_target_vel_z"])
 
 
 def test_disabled_manager_holds_zero_target_but_reports_real_motion():
@@ -154,7 +160,8 @@ def test_disabled_manager_holds_zero_target_but_reports_real_motion():
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
-def test_runner_whitelist_collects_all_human_fields_and_npz_roundtrip(runner, tmp_path):
+@pytest.mark.parametrize("mode", ["cooperative", "sine"])
+def test_runner_whitelist_collects_all_human_fields_and_npz_roundtrip(runner, mode, tmp_path):
     path = ROOT / "scripts" / (runner + ".py")
     tree = ast.parse(path.read_text())
     assignment = next(node for node in tree.body if isinstance(node, ast.Assign)
@@ -166,7 +173,7 @@ def test_runner_whitelist_collects_all_human_fields_and_npz_roundtrip(runner, tm
     assert set(HUMAN_STEP_EXTRA_FIELDS) <= set(fields)
     names = {"_tensor_to_numpy", "_collect_step_extras"} if runner == "zero_action_policy_eval" else {"_tensor_to_numpy", "_collect_tensor_fields"}
     namespace = load_definitions(path, names, namespace)
-    state = fake_env().robustness.get_state()
+    state = fake_env(mode).robustness.get_state()
     if runner == "zero_action_policy_eval":
         collected = namespace["_collect_step_extras"]({"step": state})
     else:
@@ -186,7 +193,10 @@ def test_new_and_legacy_yaml_supported_by_strict_config_loaders(runner):
     namespace = load_definitions(path, {"_set_known_attrs"}, {"Any": Any})
     paths = [ROOT / "environments/configs/template_eval_disturbance.yaml",
              *sorted((ROOT / "environments/configs").glob("human_*_eval.yaml"))]
-    assert len(paths) == 4
+    assert {path.name for path in paths} == {
+        "template_eval_disturbance.yaml", "human_cooperative_eval.yaml", "human_random_walk_eval.yaml",
+        "human_disturbed_eval.yaml", "human_sine_eval.yaml",
+    }
     for config_path in paths:
         values = yaml.safe_load(config_path.read_text())["robustness"]
         cfg = make_cfg()
@@ -210,3 +220,18 @@ def test_new_and_legacy_yaml_supported_by_strict_config_loaders(runner):
     torch.testing.assert_close(state["human_ou_sigma"], torch.full((2,), 0.01))
     assert torch.equal(state["human_ou_theta"], state["external_disturbance_ou_theta"])
     assert torch.equal(state["human_ou_sigma"], state["external_disturbance_ou_sigma"])
+
+
+@pytest.mark.parametrize("interface", ["thrust", "velocity", "position"])
+def test_sine_manager_preview_and_substeps_do_not_change_drone_commands(interface):
+    env = fake_env("sine", interface=interface)
+    env.control_interface.set_command_z(0.12)
+    preview = env.robustness.get_human_velocity_command_preview(torch.tensor([0.01, 0.02, 0.03]))
+    env.robustness.prepare_human_step(env)
+    for index in range(3):
+        env.robustness.before_physics_step(env)
+        torch.testing.assert_close(env.drone_rope_plank.target[:, 0], preview[:, index], rtol=0, atol=1e-8)
+        env.drone_rope_plank.data.joint_vel[:] = 0.27
+        env.robustness.after_physics_step(env)
+    torch.testing.assert_close(env.control_interface.command_velocity[:, 2], torch.full((2,), 0.12))
+    assert env.robustness.get_state()["human_behavior_type_id"].tolist() == [3, 3]

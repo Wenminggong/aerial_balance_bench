@@ -631,8 +631,9 @@ predictor 不推进时，其 `human_velocity_z_used` 为零，即未用于延迟
 | 开启 | `[pg, vg, tau_s, gain, bias, human_vel_z]` | 6 |
 
 `NP=5` 和 `PARAMETER_FIELDS` 保持历史含义，使用 `parameter_fields(cfg)` 和
-`parameter_dimension(cfg)` 获取有效结构。policy 和 core 共享 `HumanMotionCfg`，
-没有第二个人运动开关。NumPy 输入、OCP 初始化及单／批量求解使用相同 schema。
+`parameter_dimension(cfg)` 获取有效结构。policy 的扩展配置向 core 传递仅含
+`enabled` 的 `HumanMotionCfg`；估计器参数不进入 solver schema。
+NumPy 输入、OCP 初始化及单／批量求解使用相同 schema。
 
 fingerprint schema 升至 3，包含开关、有效参数结构和维数。两种模型使用独立缓存，
 不会误用原二进制；历史缓存不删除。实时速度只作为阶段参数，不参与 fingerprint，
@@ -651,7 +652,7 @@ python scripts/acados_nmpc_unified_eval.py \
   --num_envs 16 --episodes 16 --headless
 ```
 
-两者默认 seed=666，环境为 `unified_tracking_constant.yaml`（当前 cooperative）。
+两者默认 seed=666，环境为 `unified_tracking_constant.yaml`，人行为取该配置的当前设置。
 比较 random-walk 时，对两次运行使用同一份 `human_behavior_type: random-walk`
 环境配置并通过 `--env_config` 传入。重复运行请用 `--run_name` 指定新名称，
 或将配置中的 `run_name` 设为 null 以使用时间戳，避免覆盖已有 rollout。
@@ -695,3 +696,143 @@ python scripts/analyze_human_motion_rollouts.py \
 该工具分别报告 $D$ 和 $D+N$ 时刻的常值速度预测误差；速度诊断跳过无法从
 前一步日志重建的初始／reset 后测量，状态预测诊断排除跨 reset 的预测对。短时验证和本次配对结果见
 [人速度建模验证记录](human_motion_validation.md)。
+
+## 16. ARJ 与正弦命令 Oracle
+
+### 方法选择与兼容性
+
+`human_motion.enabled` 仍是总开关，默认 false。开启时新增
+`human_motion.method`，默认 `measured_velocity`，所以旧 YAML 保持原行为。
+
+| 方法 | 配置 | 预测来源 |
+|---|---|---|
+| Reactive | `enabled: false` | 全零；不读取人测量或预览 |
+| Measured velocity | `enabled: true, method: measured_velocity` | 实测手速常值延拓 |
+| ARJ | `enabled: true, method: augment_random_jerk` | 在线六维 UKF 后验的条件均值 |
+| Oracle | `enabled: true, method: oracle_sine` | 当前 episode 的正弦速度命令 |
+
+四种方法共用原有物理模型、目标函数、约束、响应模型及命令队列。开启人建模的
+三种方法共用六维阶段参数和同一个 solver 缓存；ARJ 配置不参与 code-generation
+fingerprint。原有 reactive/measured 标量 predictor 路径保留。
+
+### 时间网格与输入契约
+
+令控制周期为 h，实际使用的 predictor 步数为 D（未前推时为零），OCP horizon 为 N。
+每个控制边界生成 `H[:, j] = v_h(t_k+j*h | t_k)`，j=0…D+N，形状
+`(num_envs, D+N+1)`，设备上 float32。该序列不是区间平均速度。
+
+- predictor 第 j 个区间保持 `H[:, j]`，所有 Euler/RK4 节点使用同一个人速度。
+- 区间结束时使用 `H[:, j+1]` 计算 `ab/omega` 及相关导数诊断。
+- NMPC 的阶段 0…N（含终端）使用 `H[:, D:D+N+1]`。
+- D=0 仍生成并使用未来 N 步序列，不推进 predictor 状态。
+
+通用 predictor 新增互斥关键字 `human_velocity_sequence`，形状为 `(num_envs,D+1)`；
+原 `human_velocity_z` 参数继续有效。省略两者始终表示本次人速度为零。
+
+ARJ 使用与 measured 方法相同的 `extras['human_motion']['velocity_z']`。
+Oracle 的显式接口为：
+
+```python
+offsets = policy.human_velocity_preview_offsets_s
+extras = {"human_motion": {
+    "velocity_z": current_measured_human_velocity,  # Oracle 仅用于独立测量日志
+    "preview_offsets_s": offsets,
+    "velocity_command_preview": env.robustness.get_human_velocity_command_preview(offsets),
+}}
+actions = policy.act(observations, extras)
+```
+
+runner 只在 Oracle 方法调用环境预览接口，并在每次动作前读取新测量和新预览。
+非正弦环境配置 Oracle 会在初始化时拒绝。关闭扰动的正弦模型允许零命令预览。
+缺失、错误形状、不一致时间网格或非有限值会在 solver fallback 之前报错。
+任意 reset 都使对应行旧预览失效；不推测下一 episode 参数。
+
+**Oracle 精确的是控制边界上的命令采样值。** 预测模型在整个控制步保持该值；
+真实正弦命令在物理子步采用右端点采样，因此仍有时间离散近似。实际关节速度还有
+驱动跟踪误差，尤其在非零初相位启动时。此方法不提供精确实测手速，也不是严格
+闭环性能上界。它不获得未来无人机响应噪声或额外的延时真值。
+
+### ARJ 估计器
+
+状态为 `[pb,vb,theta,vh,ah,jh]`，测量为 `[pb,vb,theta,omega,vh]`；人的过程模型为
+`vh_dot=ah, ah_dot=jh, jh_dot=-lambda_j*jh`。球/梁导数复用当前 benchmark 的 Torch
+实现，包括球位置偏移和绳约束，未使用旧离线文件中不同的几何公式。
+
+reset 后首帧从当前测量初始化 `pb/vb/theta/vh`，`ah=jh=0`、协方差 P0，不前推。
+其后每次 act 先预测过去一个控制周期，再用当前测量更新。过去区间无人机速度
+由前后两次实测速度线性插值；测量方程用当前无人机速度。不会使用刚计算的未来
+控制命令。UKF 的球/梁估计不替换 NMPC 的观测起点。
+
+状态预测采用 RK4，Q 是**每次更新的离散协方差**，不按 h 隐式缩放。加入 Q 后
+重新生成测量 sigma points。内部在 CPU/CUDA 上使用 float64，输出预览为 float32。
+预测取条件均值，不消费随机数，不裁剪人速度、加速度或 jerk。
+
+```yaml
+human_motion:
+  enabled: true
+  method: augment_random_jerk
+  arj:
+    lambda_j: 1.0  # 1/s
+    alpha: 0.001
+    beta: 2.0
+    kappa: 0.0
+    process_covariance_diag: [1.0e-5, 1.0e-3, 1.0e-5, 1.0e-8, 1.0e-6, 1.0e-2]
+    measurement_covariance_diag: [1.0e-6, 1.0e-4, 1.0e-6, 1.0e-2, 1.0e-6]
+    initial_covariance_diag: [1.0e-5, 1.0e-3, 1.0e-5, 1.0e-6, 1.0e-1, 1.0e-1]
+```
+
+上面也是当前默认值，2026-11-30 使用现有日志离线校准，适用于 **60 Hz、低噪声的仿真
+关节速度测量**。R 中角速度项包含几何模型失配的有效不确定性；直接人速度测量的
+标准差为 0.001 m/s。所有数组均为方差而非标准差，Q 非负，R/P0 严格为正，长度分别
+为 6/5/6。物理参数来自解析后的 policy model，滤波周期取控制周期，不重复配置。
+校准数据、留出验证、适用范围及旧参数恢复方式见 [ARJ 参数校准](arj_parameter_calibration.md)。
+本次只验证固定输入的离线估计，不等同于新参数已通过闭环 Isaac 验证；改变频率或
+使用真实传感器时须重新校准 Q/R。
+
+偏移 s 的未来均值为
+`vh + ah*s + jh*(s/lambda_j - (1-exp(-lambda_j*s))/lambda_j**2)`。
+lambda_j=0 时为 `vh+ah*s+0.5*jh*s**2`；近零使用稳定级数计算。查询不推进状态
+或协方差。局部 reset、设备迁移均按环境独立处理。
+
+协方差先对称化，必要时添加小对角扰动或进行特征值修复。不可恢复的数值问题
+只重置对应环境滤波器，并在当帧使用实测速度常值延拓；记录 fallback 和计数。
+输入缺失／非有限是调用错误，不静默回退。
+
+### 配对运行与诊断
+
+共享环境为 `environments/configs/unified_tracking_human_sine.yaml`，与现有 constant
+环境相比只切换人行为及正弦参数。`human_sine_eval.yaml` 属于 target-position
+入口，不适用于此 unified runner。
+
+```bash
+python scripts/acados_nmpc_unified_eval.py \
+  --config baselines/configs/acados_nmpc_human_arj_eval.yaml \
+  --num_envs 2 --episodes 2 --headless
+python scripts/acados_nmpc_unified_eval.py \
+  --config baselines/configs/acados_nmpc_human_oracle_eval.yaml \
+  --num_envs 2 --episodes 2 --headless
+```
+
+对 reactive/measured 两个已有 run config 同样传入
+`--env_config environments/configs/unified_tracking_human_sine.yaml` 即可在同一环境比较。
+ARJ 可使用其他人行为配置，Oracle 仅用于 sine。重复运行应指定新 `--run_name`。
+
+新增 policy 日志：
+
+- `policy_human_velocity_preview`、`policy_human_preview_offsets_s`：完整序列和网格。
+- `policy_human_velocity_measurement_z`：动作前实测速度，reactive 为未读取占位零。
+- `policy_arj_human_state`：`[vh,ah,jh]`；`policy_arj_covariance_diag`：六维协方差对角。
+- `policy_arj_innovation`：五维测量创新；`policy_arj_fallback`、`fallback_count`、
+  `covariance_repaired`、`update_count` 使用同一 `policy_arj_` 前缀。
+
+`acados_nmpc_human_velocity_z_used` 在新方法中表示当前预览起点 `H[:,0]`，NMPC
+阶段 0 实际使用 `H[:,D]`；旧方法中两者相同。不得对 ARJ/Oracle 断言该字段等于
+当前测量。metadata 保存 method、离散方式、时间偏移和完整滤波参数。
+
+`analyze_human_motion_rollouts.py` 保留旧日志分析，并对新日志报告各提前量的人速度
+预测误差；Oracle 另报告命令预测误差与命令跟踪误差。跨 reset 样本被排除，终止步
+仍保留原 episode 的日志。原 evaluator 指标未改变；报告整批 act 耗时和估计器／
+solver fallback，不以离线预测误差自动推断闭环收益。
+
+单测、旧方法逐元素对照及六组 Isaac 短测见
+[ARJ/Oracle 验证记录](human_prediction_validation.md)。

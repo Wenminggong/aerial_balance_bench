@@ -212,7 +212,8 @@ def test_disabled_ignores_extras_and_strict_flag(monkeypatch):
     assert torch.count_nonzero(policy.human_velocity_z_used) == 0
     cfg.human_motion.enabled = "false"
     with pytest.raises(ValueError, match="boolean"):
-        core.validate_controller_cfg(policy.controller_cfg)
+        # Policy source options are now separated from the solver-only config.
+        policy_module.AcadosNMPCPolicy(cfg, 2, "cpu", 1/60, raw_observation_fields=fields(2))
 
 
 def test_offline_alignment_excludes_terminal_transition_but_allows_new_episode():

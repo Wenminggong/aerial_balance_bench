@@ -46,19 +46,24 @@ _LOG_BUFFERS = {
     "human_vel_ti": "vel_ti",
     "human_vel_td": "vel_td",
     "human_vel_max_acc": "vel_max_acc",
+    "human_sine_velocity_amplitude": "sine_amplitude",
+    "human_sine_period_s": "sine_period",
+    "human_sine_phase_rad": "sine_phase",
+    "human_sine_time_s": "sine_time",
+    "human_sine_tracking_error_z": "sine_tracking_error",
 }
 HUMAN_STEP_EXTRA_FIELDS = (*_LOG_BUFFERS, "human_behavior_type_id")
 
 
 class HumanBehaviorModel:
-    """Cascaded PID + error-dependent disruption + recentering + OU velocity.
+    """Composite human behavior or independent sinusoidal velocity commands.
 
     Inputs to reset/history initialization are full-batch tensors; ``env_ids``
     selects rows. All state is local to this model, including error differences.
     Configuration is fixed for the lifetime of the model.
     """
 
-    MODE_IDS = {"cooperative": 0, "random-walk": 1, "disturbed": 2}
+    MODE_IDS = {"cooperative": 0, "random-walk": 1, "disturbed": 2, "sine": 3}
     _INTERNAL_BUFFERS = (
         "error_prev1", "error_prev2", "theta_target", "theta_error_prev1",
         "theta_error_prev2", "vel_target", "vel_increment", "acc_sum", "acc_count",
@@ -82,6 +87,8 @@ class HumanBehaviorModel:
             (self.num_envs,), self.MODE_IDS[self.mode], device=self.device, dtype=torch.long
         )
         self.ramp_counter = torch.zeros((self.num_envs, 1), device=self.device, dtype=torch.long)
+        self.sine_physics_steps = torch.zeros_like(self.ramp_counter)
+        self._sine_physics_dt: float | None = None
         self.decimation = 1
 
     def _validate_config(self):
@@ -120,6 +127,37 @@ class HumanBehaviorModel:
             lo, hi = map(float, bounds)
             if not math.isfinite(lo) or not math.isfinite(hi) or lo < 0 or lo > hi:
                 raise ValueError(f"robustness.{name} must be finite, nonnegative and ordered")
+        if self.mode == "sine":
+            self._validate_sine_config()
+
+    def _validate_sine_config(self) -> None:
+        bounds_by_name: dict[str, tuple[float, ...]] = {}
+        for name in ("human_sine_velocity_amplitude_range", "human_sine_period_s_range",
+                     "human_sine_phase_rad_range"):
+            try:
+                bounds = tuple(float(value) for value in getattr(self.cfg, name))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"robustness.{name} must contain two finite ordered bounds") from exc
+            if len(bounds) != 2 or not all(math.isfinite(value) for value in bounds) or bounds[0] > bounds[1]:
+                raise ValueError(f"robustness.{name} must contain two finite ordered bounds")
+            stored = torch.tensor(bounds, device="cpu", dtype=torch.float32)
+            if not torch.isfinite(stored).all() or bounds[1] - bounds[0] > torch.finfo(torch.float32).max:
+                raise ValueError(f"robustness.{name} must be representable as a finite float32 range")
+            if name == "human_sine_period_s_range" and stored[0] <= 0:
+                raise ValueError(f"robustness.{name} must remain strictly positive in float32")
+            bounds_by_name[name] = bounds
+        amplitude_min, amplitude_max = bounds_by_name["human_sine_velocity_amplitude_range"]
+        period_min, _ = bounds_by_name["human_sine_period_s_range"]
+        if amplitude_min < 0:
+            raise ValueError("robustness.human_sine_velocity_amplitude_range must be nonnegative")
+        if period_min <= 0:
+            raise ValueError("robustness.human_sine_period_s_range must be strictly positive")
+        peak_acc = 2.0 * math.pi * amplitude_max / period_min
+        if peak_acc > float(self.cfg.human_vel_max_acc):
+            raise ValueError(
+                "Sine range exceeds robustness.human_vel_max_acc: "
+                f"2*pi*amplitude_max/period_min = {peak_acc:g}; reduce amplitude or increase period"
+            )
 
     def _ids(self, env_ids: Sequence[int] | torch.Tensor) -> torch.Tensor:
         return torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
@@ -142,11 +180,22 @@ class HumanBehaviorModel:
         for name in self._buffer_names:
             getattr(self, name)[ids] = 0.0
         self.ramp_counter[ids] = 0
+        self.sine_physics_steps[ids] = 0
         self.pos_ref[ids] = self._column(position_reference)[ids]
         self.enabled[ids] = float(self.active)
         if not self.active:
             return
         cfg = self.cfg
+        if self.mode == "sine":
+            for name, field in (("sine_amplitude", "human_sine_velocity_amplitude_range"),
+                                ("sine_period", "human_sine_period_s_range"),
+                                ("sine_phase", "human_sine_phase_rad_range")):
+                self._sample(ids, name, *map(float, getattr(cfg, field)))
+            self.vel_max_acc[ids] = cfg.human_vel_max_acc
+            initial = self._sine_velocity(self.sine_time[ids], ids)
+            for name in ("vel_cmd", "vel_target", "vel_des", "behavior_term"):
+                getattr(self, name)[ids] = initial
+            return
         for name in ("pos_k_base", "pos_deadzone", "pos_corr_tau"):
             stem = "human_" + name
             if cfg.human_pos_feedback_sample:
@@ -162,7 +211,7 @@ class HumanBehaviorModel:
             for suffix in ("wd", "sigma_d", "e_scale"):
                 self._sample(ids, "behavior_" + suffix, getattr(cfg, f"human_disturbed_{suffix}_min"),
                              getattr(cfg, f"human_disturbed_{suffix}_max"))
-        # All modes use the same OU configuration and reset-time sampling rule.
+        # The three composite modes retain their original RNG consumption order.
         self._sample(ids, "ou_theta", *cfg.external_disturbance_ou_theta_range)
         self._sample(ids, "ou_sigma", *cfg.external_disturbance_ou_sigma_range)
         for name, default in (("angle_kp", 0.5), ("angle_ti", 1.5), ("angle_td", 0.6), ("vel_kp", 10.0)):
@@ -200,6 +249,19 @@ class HumanBehaviorModel:
         self.acc_mean.zero_()
         self.ramp_counter.zero_()
         if not self.active:
+            return
+        if self.mode == "sine":
+            physics_dt = dt / self.decimation
+            if self._sine_physics_dt is not None and not math.isclose(
+                physics_dt, self._sine_physics_dt, rel_tol=1e-12, abs_tol=0.0
+            ):
+                raise ValueError("Sine motion requires a fixed physics timestep for its episode clock")
+            self._sine_physics_dt = physics_dt
+            end_time = (self.sine_physics_steps + self.decimation).to(torch.float64) * physics_dt
+            self.vel_target.copy_(self._sine_velocity(end_time))
+            self.vel_des.copy_(self.vel_target)
+            self.behavior_term.copy_(self.vel_target)
+            self.acc_cmd.copy_((self.vel_target - self.vel_cmd) / dt)
             return
         error, theta, position = (self._column(x) for x in (error, theta, position))
         d1 = error - self.error_prev1
@@ -247,12 +309,55 @@ class HumanBehaviorModel:
         self.vel_increment.copy_(delta / self.decimation)
 
     def advance_substep(self) -> torch.Tensor:
-        """Return this substep's command; never overshoot the prepared target."""
+        """Return this substep's command; hold once the prepared interval ends."""
         if self.active:
+            if self.mode == "sine":
+                if self._sine_physics_dt is None:
+                    raise RuntimeError("Call prepare_step before advancing sine motion")
+                advancing = self.ramp_counter < self.decimation
+                self.sine_physics_steps.add_(advancing.to(torch.long))
+                self.ramp_counter.add_(advancing.to(torch.long))
+                time_s = self.sine_physics_steps.to(torch.float64) * self._sine_physics_dt
+                self.sine_time.copy_(time_s)
+                self.vel_cmd.copy_(self._sine_velocity(time_s))
+                return self.vel_cmd
             self.ramp_counter.add_(1)
             self.vel_cmd.copy_(torch.where(self.ramp_counter >= self.decimation,
                                            self.vel_target, self.vel_cmd + self.vel_increment))
         return self.vel_cmd
+
+    def _sine_velocity(
+        self, time_s: torch.Tensor, env_ids: slice | torch.Tensor = slice(None),
+    ) -> torch.Tensor:
+        """Evaluate the shared waveform; float64 phase arithmetic avoids clock drift."""
+        amplitude = self.sine_amplitude[env_ids].to(torch.float64)
+        period = self.sine_period[env_ids].to(torch.float64)
+        phase = self.sine_phase[env_ids].to(torch.float64)
+        return (amplitude * torch.sin(2.0 * math.pi * time_s.to(torch.float64) / period + phase)).to(torch.float32)
+
+    def preview_velocity_command(self, offsets_s: torch.Tensor) -> torch.Tensor:
+        """Return (num_envs, num_offsets) sine target samples without advancing state.
+
+        Offsets are nonnegative seconds from each row's current episode clock.
+        Zero denotes the current target. Commands are sampled at physics-substep
+        right endpoints; these values are neither interval averages nor actual
+        joint velocities. A reset invalidates previews for the reset rows.
+        """
+        if self.mode != "sine":
+            raise ValueError("Human velocity command preview is only supported for sine behavior")
+        if not isinstance(offsets_s, torch.Tensor):
+            raise TypeError("offsets_s must be a tensor")
+        if offsets_s.ndim != 1 or offsets_s.numel() == 0 or offsets_s.is_complex():
+            raise ValueError("offsets_s must be a nonempty one-dimensional real tensor")
+        offsets = offsets_s.to(device=self.device, dtype=torch.float64)
+        if not torch.all(torch.isfinite(offsets) & (offsets >= 0)):
+            raise ValueError("offsets_s must contain finite nonnegative seconds")
+        if not self.active:
+            return torch.zeros((self.num_envs, offsets.numel()), device=self.device, dtype=torch.float32)
+        if torch.any(self.sine_period <= 0):
+            raise RuntimeError("Reset all environments before requesting a sine preview")
+        time_s = self.sine_physics_steps.to(torch.float64) * (self._sine_physics_dt or 0.0)
+        return self._sine_velocity(time_s + offsets.unsqueeze(0))
 
     def record_measurement(
         self, position: torch.Tensor, velocity: torch.Tensor, acceleration: torch.Tensor,
@@ -262,6 +367,8 @@ class HumanBehaviorModel:
         ids = slice(None) if env_ids is None else self._ids(env_ids)
         self.pos[ids] = self._column(position)[ids]
         self.vel[ids] = self._column(velocity)[ids]
+        if self.mode == "sine" and self.active:
+            self.sine_tracking_error[ids] = self.vel[ids] - self.vel_cmd[ids]
         if accumulate:
             self.acc_sum[ids] += self._column(acceleration)[ids]
             self.acc_count[ids] += 1

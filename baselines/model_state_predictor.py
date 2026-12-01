@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import torch
 
 from .base_policy import ObservationIndex
+from .ball_beam_dynamics import beta_torch, derivatives_torch, safe_denominator_torch
 
 
 def extract_reference_positions(
@@ -342,11 +343,14 @@ class VelocityModelStatePredictor:
         *,
         reference_positions: torch.Tensor | None = None,
         human_velocity_z: torch.Tensor | None = None,
+        human_velocity_sequence: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Predict through the delay, holding optional measured human velocity fixed.
+        """Predict through the delay with constant or per-control-step human velocity.
 
         ``None`` means zero human velocity on this call; no measurement is cached
         for subsequent calls. Drone velocity/position remain absolute quantities.
+        A sequence contains D+1 boundary samples; interval j holds sample j,
+        and endpoint derivatives use sample j+1. D is zero when inactive.
         """
         observation = observation.to(device=self.device, dtype=torch.float32)
         if observation.shape != (self.num_envs, 11):
@@ -355,6 +359,21 @@ class VelocityModelStatePredictor:
                 f"({self.num_envs}, 11), got {tuple(observation.shape)}."
             )
         self.human_velocity_z_used.zero_()
+        if human_velocity_sequence is not None:
+            if human_velocity_z is not None:
+                raise ValueError("Provide only one of human_velocity_z and human_velocity_sequence.")
+            horizon = self.delay_step if self.active else 0
+            if not isinstance(human_velocity_sequence, torch.Tensor):
+                raise TypeError("human_velocity_sequence must be a tensor.")
+            if human_velocity_sequence.shape != (self.num_envs, horizon + 1):
+                raise ValueError("human_velocity_sequence must have shape (num_envs, D+1).")
+            if human_velocity_sequence.is_complex():
+                raise ValueError("human_velocity_sequence must be real and finite.")
+            human_velocity_sequence = human_velocity_sequence.to(device=self.device, dtype=torch.float32)
+            if not torch.all(torch.isfinite(human_velocity_sequence)):
+                raise ValueError("human_velocity_sequence must be finite.")
+            if self.active:
+                self.human_velocity_z_used.copy_(human_velocity_sequence[:, 0])
         if human_velocity_z is not None:
             if not isinstance(human_velocity_z, torch.Tensor):
                 raise TypeError("human_velocity_z must be a tensor.")
@@ -422,8 +441,11 @@ class VelocityModelStatePredictor:
                 vrz_start,
                 vrz_half,
                 vrz,
-                self.human_velocity_z_used,
+                self.human_velocity_z_used if human_velocity_sequence is None else human_velocity_sequence[:, step_id],
             )
+            if human_velocity_sequence is not None:
+                endpoint = self._derivatives(pb, vb, theta, vrz, human_velocity_sequence[:, step_id + 1])
+                ab, omega = endpoint[:, 1], endpoint[:, 2]
             alpha = (omega - omega_prev) / self.step_dt
             arz = (vrz - vrz_prev) / self.step_dt
             drz = drz + displacement_z
@@ -690,26 +712,13 @@ class VelocityModelStatePredictor:
         vrz: torch.Tensor,
         human_velocity_z: torch.Tensor | float = 0.0,
     ) -> torch.Tensor:
-        beta = self._beta(theta)
-        denominator = self.plank_length * self._safe_denominator(torch.cos(beta - theta))
-        omega = (human_velocity_z - vrz) * torch.cos(beta) / denominator
-        ball_inertia = self.ball_inertia_ratio * self.ball_mass * self.ball_radius**2
-        effective_mass = ball_inertia / self.ball_radius**2 + self.ball_mass
-        ab = self.ball_mass * (
-            pb + self.ball_position_offset - self.plank_length
-        ) * omega.square()
-        ab -= self.ball_mass * self.gravity * torch.sin(theta)
-        ab = ab / effective_mass
-        return torch.stack((vb, ab, omega), dim=-1)
+        return derivatives_torch(pb, vb, theta, vrz, human_velocity_z, self)
 
     def _beta(self, theta: torch.Tensor) -> torch.Tensor:
-        sin_beta = (self.plank_length / self.rope_length) * (1.0 - torch.cos(theta))
-        sin_beta = torch.clamp(sin_beta, min=-1.0 + self.epsilon, max=1.0 - self.epsilon)
-        return torch.asin(sin_beta)
+        return beta_torch(theta, self)
 
     def _safe_denominator(self, value: torch.Tensor) -> torch.Tensor:
-        sign = torch.where(value >= 0.0, torch.ones_like(value), -torch.ones_like(value))
-        return torch.where(torch.abs(value) < self.epsilon, sign * self.epsilon, value)
+        return safe_denominator_torch(value, self.epsilon)
 
     @staticmethod
     def _as_float(value, field_name: str) -> float:

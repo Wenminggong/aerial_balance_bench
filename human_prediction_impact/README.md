@@ -1,0 +1,202 @@
+# Human prediction impact
+
+研究问题：在无人机与人协作平衡球时，人行为预测在何种延时、执行响应和控制 horizon 下有帮助？
+
+本目录提供实验工具，**实现阶段不运行 Isaac 预检或正式实验**。下列完整运行命令由使用者主动执行。
+
+## 延时 × 响应时间网格
+
+从仓库根目录执行
+
+```bash
+bash human_prediction_impact/run_delay_tau_grid.sh
+```
+
+[网格协议](configs/sine_delay_tau_grid.yaml) 固定 NMPC horizon 为 30。依次取延时 10、20、30 步和响应时间常数 100、300、500 ms，每格依次运行 Reactive、Measured、ARJ、Oracle。正式评估共 36 次，每次记录 300 个环境的首个 episode，最长 20 s。按上一轮耗时和原始文件大小估算，正式部分约需 6.1 小时、1.17 GiB 原始 HDF5，预检、报告、重试和构建缓存另计。
+
+默认先在 30 步、500 ms 下为四种方法各做一次 4 环境预检。预检检查正弦四角参数、采样的延时和 τ、未来速度的时间偏移，以及进入响应模型的命令是否来自对应环境的延时队列。正式评估沿用已有调度器的运行时和磁盘检查、进度监控、超时清理与最多两次自动重试。
+
+```bash
+# 只查看任务清单与预算
+bash human_prediction_impact/run_delay_tau_grid.sh --dry-run
+# 跳过四次仿真预检，执行剩余正式评估
+bash human_prediction_impact/run_delay_tau_grid.sh --skip-preflight
+# 把 STUDY_DIR 设置为首次启动时打印的网格目录
+bash human_prediction_impact/run_delay_tau_grid.sh --resume "$STUDY_DIR" --skip-preflight
+```
+
+每次续跑核对协议、源码和依赖，逐任务验证完成标记及文件哈希。失败或损坏的 attempt 留在原位置，下一次尝试使用新目录。监控阈值通过下文的 `--watchdog-*` 参数调整。完整原始数据、运行记录和报告均位于 `results/sine_delay_tau_grid_300_<指纹>/`。
+
+每完成一格，`report.md` 更新九格数值表和热图，缺失值显示为横线。`tables/paired_differences.csv` 给出各格内四组方法配对差异，符号为 candidate − baseline。收益热图统一正值表示改善。`tables/interaction_contrasts.csv` 报告 ARJ 相对 Measured 的误差改善（cm）和目标区时间增益（百分点）的四角交互量。初值、人行为参数和归一到各中心的延时、τ 偏移配对通过后，按共同环境编号计算 5000 次 bootstrap 区间。跨格配对失败时保留点估计并记录不匹配字段。条件内提前失败计入完成率和失败惩罚误差。5–20 s 维持误差的分母限于存活 episode。
+
+## 一条命令
+
+从 `aerial_balance_bench` 根目录执行：
+
+```bash
+bash human_prediction_impact/run_all.sh
+```
+
+如已检查过之前的预检，希望本次直接进入正式实验，可显式跳过7次仿真预检：
+
+```bash
+bash human_prediction_impact/run_all.sh --skip-preflight
+```
+
+此选项只跳过预检仿真，仍执行依赖/GPU/磁盘检查、正式数据校验、进程退出清理和5秒间隔；64次正式评估及其顺序不变。`manifest.yaml` 中记录 `preflight_mode: skipped_by_request`，报告注明本次跳过；不会把未运行的预检标为完成，也不会将旧版本预检冒充为当前版本的验证。每次希望跳过时都需带上该选项，不带时恢复默认预检流程。同一代码/协议下该选项不改变 study 身份或正式结果的续跑规则。
+
+继续已有实验时，显式指定 study 目录：
+
+```bash
+bash human_prediction_impact/run_all.sh \
+  --resume human_prediction_impact/results/sine_300_84df36ffacbd1ee0 \
+  --skip-preflight
+```
+
+这会在同一目录补齐剩余任务。进度监控更新时，该目录已有 **40 次评估**通过完整性校验，剩余 **24 次**，首个待运行任务为 `d00_tau100_n30/reactive`。实际数量以每次启动的校验结果为准。后续中断后仍执行这条命令。加上 `--dry-run` 可先查看逐项 `SKIP` / `RUN` 和剩余数量，不启动仿真或修改结果。
+
+默认使用 `/home/wenminggong/anaconda3/envs/isaac-sim/bin/python`，可通过 `HPI_PYTHON` 指定其他已配置 Isaac 的解释器。需要 Isaac Sim/Lab、CUDA GPU、acados、CasADi、Torch、Gymnasium、NumPy、PyYAML、h5py 和 matplotlib。默认 acados 在仓库父目录的 `acados`，可以设置 `ACADOS_SOURCE_DIR`。
+
+入口补充 `PYTHONPATH` 和 `LD_LIBRARY_PATH`，保留原路径；子进程固定 `OMP_NUM_THREADS=1`，acados batch threads 为 1。不会安装依赖、启动训练或修改已有实验数据。
+
+先查看配置和完整任务清单：
+
+```bash
+bash human_prediction_impact/run_all.sh --dry-run
+# 也可查看跳过预检时的任务清单：
+bash human_prediction_impact/run_all.sh --skip-preflight --dry-run
+```
+
+dry-run 只读取配置、代码和已有结果的完整性信息，不检查 GPU、不导入 Isaac runner、不启动仿真、不创建或写入结果目录。CPU 工具依赖 NumPy、PyYAML、h5py。可通过 `--config path.yaml` 指定完整协议文件；扫描轴和频率是固定协议，未知字段或不支持的扫描会报错。`--resume` 默认读取该目录的 `protocol_resolved.yaml`；同时提供 `--config` 时必须与保存的协议一致。
+
+## 协议
+
+默认配置：[configs/sine_300.yaml](configs/sine_300.yaml)。
+
+- 每次 300 个并行环境，仅保留每个环境首个 episode，共 300 个；最长 20 s / 1200 个控制步。
+- 控制 60 Hz、物理 180 Hz。目标为 episode 内不变的 uniform[0.1,0.6] m，初始球位置独立采样且避开目标 ±0.05 m。
+- sine 幅值 uniform[0.1,0.2] m/s，周期 uniform[4,6] s，初相位 0，episode 内参数不变。最大加速度 0.314 m/s²，小于配置上限 3.0 m/s²；理想最大位移 0.382 m。
+- 四种方法：reactive、measured velocity、ARJ、oracle sine。使用现有 acados 控制器、动力学、代价、约束；ARJ 使用当前默认参数，2026-11-30 已离线校准，见 [参数说明](../docs/arj_parameter_calibration.md)。
+- delay：0/6/12/18/24/30 控制步，正值按中心 ±2 步离散均匀采样；固定 τ=0、N=30。
+- τ：0/100/200/300/400/500 ms，正值按中心 ±20 ms 连续均匀采样；固定 delay=0、N=30。
+- N：5/10/15/20/25/30；固定 delay=0、τ=0。
+- 零值不随机化。环境参数按 episode 冻结，模型只使用中心值，gain=1、bias=0、响应噪声关闭；物理响应补偿参数保持现有值。
+- τ=0 是零**目标**响应时间常数，并非宣称仿真的实际速度瞬时跟踪。Oracle 是正弦**命令**的控制边界采样，控制模型区间内保持常值；不是精确实际手速预览或严格上界。
+- seed=666，在 policy 初始化后重新设随机种子再正式 reset。四种方法逐元素核验初值、目标、sine 参数、实际 delay/τ/gain/bias。
+- 参考预览 60 步，condensing horizon=min(10,N)。公共锚点只执行一次。
+
+总计 16 个条件 × 4 种方法 = **64 次评估、19,200 个 episode**。先完成粗扫描 28 次，再补齐 36 次。默认完整流程：7 次小规模预检 → 公共锚点四方法 → 其余粗扫描 → 中间报告 → 剩余扫描 → 最终报告。预检四环境覆盖 A/T 四角点，四方法验证共同基准，ARJ 额外验证 D=30、τ=500ms、N=5；均设置完整 20 s，正常控制失败仍允许提前终止。
+
+此前短测外推基础约 9.8 h，建议预留 12–14 h，**不是本实现已执行的实验结果**。运行中按已完成进程的平均端到端耗时更新 ETA，horizon 不同会使 ETA 变化。单个仿真子进程顺序运行；每次实际启动的任务退出后检查进程组、清理残留进程并等待 5 s，再进入后续分析或任务。64 次正式评估和7次预检的固定等待合计约 5.9 分钟，端到端耗时及 ETA 包含这部分时间。
+
+## 结果、续跑和失败处理
+
+产物位于 `results/sine_300_<配置和代码指纹>/`，包含：
+
+```text
+protocol_resolved.yaml   manifest.yaml   budget.json
+provenance/             preflight/      build_cache/
+runs/<condition>/<method>/attempt_001/
+tables/                 figures/        report.md
+```
+
+每个 attempt 保存输入环境/运行/策略配置、resolved 配置、console.log、process_cleanup.json、rollout.h5、benchmark_episodes.npz、episode_metrics.npz、forecast.json、diagnostics.json、runtime.json、summary.json 和 complete.json。
+
+未指定 `--resume` 时，入口仍按当前配置和代码指纹选择目录；代码更新可能生成新目录。指定 `--resume <study目录>` 则固定使用已有目录，并在任何实验启动前核对协议、任务清单和源文件哈希。允许启动文件、`process_supervisor.py`、`execution_progress.py` 的执行管理更新。对于 compact runtime 和 unified runner，仅允许插入约定的进度上报调用及其导入：校验归档源码哈希，并在移除这些调用后比较完整 AST，原有可执行代码必须一致。环境、控制器、ARJ 参数、配置生成、采集计算和分析代码的变化仍会拒绝混合续跑。依赖版本或 GPU 改变时同样拒绝。
+
+跳过依据是任务身份匹配的 `complete.json` 及全部产物 SHA-256 校验，**仅有目录不算完成**。已审计导入的 `reused_*` 结果保留使用；不扫描其他 study，不重新引入被排除的旧 ARJ 结果。如果完成标记已落盘、但 manifest 尚未来得及更新，也能恢复其完成状态。中断、失败或损坏的 attempt 保留，新建下一个 attempt 并从 reset 重跑；不恢复中途物理状态。study 文件锁阻止两个调度器同时写同一目录。
+
+续跑保留原有 study 身份、完成标记及原始 `provenance/` 快照。启动脚本升级单独记录在 `provenance/continuations/<代码哈希>/`，包含新源码哈希、变更的启动文件和运行环境；新任务通过 manifest 的 `execution_provenance` 关联该记录。旧结果不会被重新标记成由新代码运行。
+
+配置、配对、重建、产物完整性或非超时进程错误会停止调度并更新 manifest/report；控制任务正常失败和 solver fallback 作为数据记录。`console.log` 每 120 步报告首个 episode 进度。默认另启用下面的实际进度监控。
+
+### 实际进度监控与重试
+
+父进程检查每个 attempt 的 `progress.json`。工作进程只在启动阶段推进或一个完整控制步执行完毕后更新它；步数更新最多每秒写一次，阶段变更立即写入。没有后台心跳线程，重复日志、CPU/GPU 占用、同一步的重复上报均不算有效进度。普通 runner 未设置 `HPI_PROGRESS_PATH` 时不上报。
+
+|选项|默认值|含义|
+|---|---:|---|
+|`--watchdog-startup-idle-s`|120|启动、导入、环境构建、reset、保存等单个阶段的停滞窗口，秒|
+|`--watchdog-build-idle-s`|600|policy 构建阶段的停滞窗口，容纳首次 solver 编译，秒|
+|`--watchdog-rollout-idle-s`|60|仿真步数无增长的基础窗口，秒|
+|`--watchdog-max-rollout-idle-s`|300|正常较慢时允许放宽的窗口上限，秒|
+|`--watchdog-progress-factor`|8|最近最多20次实际进度上报间隔中位数的倍数|
+|`--watchdog-max-retries`|2|同一任务允许的自动重试次数；默认最多3次尝试|
+
+仿真停滞窗口为 `min(上限, max(基础窗口, 倍数 × 最近进度间隔中位数))`。只在有效进度推进时更新基准，持续刷相同步数不会延长窗口。**没有总运行时长上限**；只要持续推进，超过20分钟也不会因总时长被终止。有限停滞窗口仍可能将异常缓慢的正常调用判为超时，机器负载变化时可通过上述参数放宽。`--no-watchdog` 关闭进度监控和自动重试，保留原有退出清理及保存后的30秒退出检查。
+
+进度超时或保存后的退出超时会先清理本 attempt 的进程组、回收直接子进程并等待5秒，然后创建新的 attempt，以相同 seed、配置和初始 reset 重跑同一个任务。清理失败、磁盘不足、数据/配置错误、普通非零退出、Ctrl-C/SIGTERM 都不会触发自动重试。重试前仍检查磁盘预算。
+
+每次尝试保存 `watchdog_settings.json`，超时的阶段、最后步数、空闲时长及清理结果写入 `process_cleanup.json`。manifest 保存 `watchdog_failures` 和 `timeout_history`；次数跨启动持久化，耗尽时停止，避免无限重启。人工检查后如确需追加尝试，可显式提高 `--watchdog-max-retries`。旧 attempt 的部分原始数据和日志保留；只有最终通过完整性校验的 attempt 参与性能统计。超时属于执行异常，不作为一个额外的控制失败 episode。
+
+监控参数属于执行管理设置，独立于实验协议，不修改 `sine_300.yaml`，也不会使已完成实验失效。续跑沿用上面的命令即默认开启监控；本次更新仅做 CPU 子进程与假环境验证，未启动新的 Isaac 实验。
+
+退出保障应用于预检和正式评估的每个实际启动进程（已验证并跳过的任务无需等待）：
+
+1. 等待 runner 正常退出。`runtime.json` 在完整原始数据关闭后生成；若生成后 30 s 进程仍未退出，判为关闭超时。此限制不作用于仍在仿真或求解的任务。
+2. 无论正常退出、异常退出、Ctrl-C、SIGTERM 或磁盘检查失败，都检查本次启动的独立进程组。残留进程先收到 SIGTERM，最多等待 10 s；仍存活则发送 SIGKILL，再等待最多 5 s。直接子进程会被回收，已退出的僵尸不视为仍占用执行资源的进程。
+3. 等待 5 s，并写入 `process_cleanup.json`：进程组、runner/最终退出码、残留 PID、终止信号、关闭超时和清理结果。重复 Ctrl-C/SIGTERM 延后到这段清理完成再处理。
+4. 只有成功退出、清理完成且数据验证通过的任务才标记 complete。明确的进度/退出超时按上述次数重试；普通异常退出或无法清理时停止调度。数据和失败记录保留，下次运行重建 attempt。
+
+清理只针对调度器为本次任务创建的进程组，不扫描并终止其他 Python/Isaac 程序，不执行 GPU reset。脱离该进程组的外部服务不属于清理范围。主机断电或调度器被 SIGKILL 时无法保证执行退出处理。这个机制补强退出管理；历史 native heap 错误的根因仍未由这些 CPU 测试确认。
+
+2026-11-30 修复同时更正了 collector 的目标轨迹分类。因此代码指纹会改变，下一次运行创建新的 study 目录，默认执行预检，也可显式使用 `--skip-preflight`；旧目录和历史数据保留，不与修复后的汇总混用。已有预检的只读复核结果和适用范围见 [VALIDATION.md](VALIDATION.md)。
+
+同日后续调整了 ARJ 的默认 Q/R/P0（60 Hz 低噪声仿真），其他方法的控制计算未改。
+入口通过现有 policy 配置自动采用新值，resolved policy metadata 保存全部具体数值。
+这次参数变更同样生成新的 study 指纹，不会把旧 ARJ 的完成结果当作新参数结果跳过。
+新参数已做 CPU 回放和单元测试，随后完成 D=0、D=18 两组 ARJ 正式重评及 D=18 Oracle 补评。
+这三次新评估与五次经审计复用的其他方法结果一起保存在 `sine_300_84df36ffacbd1ee0`，
+见该目录的 `reevaluation.md`。旧 ARJ 结果未纳入此目录的对比统计。继续这组实验应使用上面的
+`--resume` 命令；原始记录及单独保存的离线校准产物不受影响。
+
+## 数据契约与磁盘
+
+所有环境首个 episode 的控制步均保留，60 Hz、不量化。基础观测前缀固定为 `[pb,vb,ab,theta,omega,alpha,drz,vrz,arz,pg,a_prev]`。未来恒定参考由初始 pg 和记录的配置恢复，不重复存储 60 步参考列。
+
+HDF5 `data/<field>` 为 `(steps,num_envs,...)`，gzip level 4 + byte shuffle 无损压缩，每 120 步写一个时间块。`lengths` 给出各首个 episode 有效步数，之后的行填零，**不代表物理测量**。`initial/observations` 与 `terminal_observations` 分别保存初始和 autoreset 前终止观测。
+
+|字段|时序 / 含义|
+|---|---|
+|observations、actions、human_measurement、actual_human_velocity_pre|动作前观测、实际返回动作、policy 收到的人速度及独立实测速度（reactive 的 policy 测量为零）|
+|human_pos_z、human_vel_z、human_acc_z、human_target_vel_z|物理步后、autoreset 前；加速度沿用环境控制步内统计语义|
+|command_z、executed_command_z、velocity_response_input_z、velocity_response_target_z|当前命令、延时执行命令及一阶响应模型输入/目标|
+|predicted_pb/vb/theta/omega/vrz|仅 D>0 保存，动作前的延时末端预测|
+|arj_state|动作前 UKF 的 v/a/j，float64|
+|solver_status、solver_fallback、arj_fallback、arj_covariance_repaired|逐步事件，可恢复全部事件索引|
+|termination_reason|位掩码：1 梁角、2 球越界、4 跟踪误差、8 超时、16 其他终止；可同时存在|
+|policy_wall_s、env_wall_s|同步 CUDA 后测得的整批 wall time，重复在仍有效的环境列中；不是单环境耗时|
+
+`metadata` 属性记录完整配置、偏移、dt、物理频率、重建版本和容差。`initial/` 保存每环境参数。ARJ 预览用 v/a/j、λ 和偏移重建（fallback 后状态同样保存）；Oracle 用 A/T/φ、物理步计数 `k*decimation` 和偏移重建。CPU 重建与执行值在预检每步、正式运行每 120 步检查，rtol=atol=1e-6；不承诺不同硬件逐比特相同。命令/测量比较可包含最后一个物理边界，但不会跨 reset。
+
+协方差、创新和 solver 内部诊断保存每 episode 的有限值 count/mean/std/min/max；全部事件索引保留，前 10 次异常保存完整诊断快照。浮点输入保持原始精度。物理 180 Hz 的每个子步、完整 UKF 协方差矩阵和逐步重复的完整预测序列不保存。
+
+预计完整 study 2–2.5 GiB，实际大小取决于轨迹。首次预算 `min(3 GiB, 启动时可用空间−2 GiB)`，保存到 budget.json；每个任务及写块前检查。续跑时将本 study 已占用字节计入总容量，重新检查可用空间，硬上限仍为3 GiB。锚点四方法完成后根据实测文件大小加余量预测剩余空间。超预算时停止，不删除、不降采样；先查看报告并释放同一分区的其他空间后重试。硬性 3 GiB 上限若确实不够，应另行调整协议预算，不能通过删改完整性标记绕过检查。
+
+中断时已写出的块保存在 `rollout.partial.h5`，不作为有效完成结果；硬中断可能使 partial 文件无法读取。当前未提交的至多 120 步内存块不保证保存。完整 run 的原始数据不会被后续任务覆盖。
+
+CPU 读取接口：
+
+```python
+from pathlib import Path
+from human_prediction_impact.storage import load_raw, reconstruct_preview
+raw = load_raw(Path(".../rollout.h5"))
+# raw["observations"][:raw["lengths"][0], 0]：第0个episode的有效观测
+# load_raw也接受历史rollout.npz，保留原字段名。
+```
+
+## 指标和报告
+
+独立实例复用原 UnifiedTrackingEvaluator，只有各环境的首个 done 可计入汇总，不修改环境自身 evaluator 的行为。目标轨迹类型取自各环境首次 reset 的实际 `trajectory_type_id` 并独立保存，避免后续 autoreset 改写归类；本协议应计入 constant 目标类别，人的 sine 行为不影响目标分类。在线 per-episode MAE/RMSE/max error 与离线原始数据核对；收敛、climbing time、success、最后1秒误差保持原定义（短 episode 使用其可用尾段）。
+
+主指标为20s完成比例和失败惩罚RMSE（失败后余下步误差取0.5m）。另外报告实际轨迹误差、目标±0.01m时间比例、存活episode的5–20s维持误差、动作RMS/饱和、fallback、逐提前量预测误差和D>0的状态预测误差。Oracle 命令预测误差与实际人速度跟踪误差分开。预检及正式summary同时记录人的最大实际位移/速度/加速度和无人机实际速度相对响应目标的RMSE，便于核查运动范围与τ=0时的响应残差。
+
+`tables/intervals.csv` 保存逐点95%区间；`paired_differences.csv` 保存 measured−reactive、ARJ−measured、Oracle−measured，按配对 episode bootstrap 5000 次。仅对双方有限的指标形成配对，维持误差因此限于共同存活样本；主失败惩罚指标包含全部样本。单一 seed、sine 行为结论不外推到其他人行为。图表为可独立导出的 SVG。
+
+## CPU 验证
+
+```bash
+/home/wenminggong/anaconda3/envs/isaac-sim/bin/python -m pytest -q human_prediction_impact/tests
+```
+
+测试使用 CPU 张量、假环境、合成数据和短时 CPU 子进程；不会创建 Isaac AppLauncher。退出测试包括孤立子进程、SIGTERM/SIGKILL、关闭超时、中断、磁盘异常、冷却间隔和其他进程隔离。真实 Isaac 的退出行为、GPU执行和闭环性能仍需在运行环境中验证。

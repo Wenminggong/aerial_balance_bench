@@ -1,0 +1,20 @@
+design: delay_tau_grid
+seed: 666
+num_envs: 300
+episodes: 300
+episode_length_s: 20.0
+control_hz: 60
+physics_hz: 180
+amplitude_range: [0.1, 0.2]
+period_s_range: [4.0, 6.0]
+phase_rad_range: [0.0, 0.0]
+human_max_acc: 3.0
+delay_steps: [10, 20, 30]
+tau_ms: [100, 300, 500]
+horizons: [30]
+delay_jitter: 2
+tau_jitter_ms: 20
+chunk_steps: 120
+budget_gib: 3.0
+reserve_gib: 2.0
+bootstrap_samples: 5000

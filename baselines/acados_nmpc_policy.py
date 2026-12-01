@@ -31,6 +31,7 @@ from .acados_nmpc_core import (
 )
 from .base_policy import BasePolicy, BasePolicyCfg, ObservationIndex
 from .model_state_predictor import VelocityModelStatePredictor, VelocityModelStatePredictorCfg
+from .human_motion_estimator import AugmentRandomJerkCfg, AugmentRandomJerkEstimator
 
 
 LEGACY_OBSERVATION_FIELDS = (
@@ -59,6 +60,14 @@ class AcadosNMPCResponseCfg:
 
 
 @dataclass
+class HumanMotionPolicyCfg(HumanMotionCfg):
+    """Preview-source configuration, deliberately kept outside the solver schema."""
+
+    method: str = "measured_velocity"
+    arj: AugmentRandomJerkCfg = field(default_factory=AugmentRandomJerkCfg)
+
+
+@dataclass
 class AcadosNMPCPolicyCfg(BasePolicyCfg):
     """Configuration of the independent acados unified-NMPC policy."""
 
@@ -68,7 +77,7 @@ class AcadosNMPCPolicyCfg(BasePolicyCfg):
     objective: AcadosNMPCObjectiveCfg = field(default_factory=AcadosNMPCObjectiveCfg)
     constraints: AcadosNMPCConstraintsCfg = field(default_factory=AcadosNMPCConstraintsCfg)
     solver: AcadosNMPCSolverCfg = field(default_factory=AcadosNMPCSolverCfg)
-    human_motion: HumanMotionCfg = field(default_factory=HumanMotionCfg)
+    human_motion: HumanMotionPolicyCfg = field(default_factory=HumanMotionPolicyCfg)
     response: AcadosNMPCResponseCfg = field(default_factory=AcadosNMPCResponseCfg)
     state_predictor: VelocityModelStatePredictorCfg = field(
         default_factory=VelocityModelStatePredictorCfg
@@ -131,7 +140,7 @@ class AcadosNMPCPolicy(BasePolicy):
             objective=cfg.objective,
             constraints=cfg.constraints,
             solver=cfg.solver,
-            human_motion=cfg.human_motion,
+            human_motion=HumanMotionCfg(enabled=cfg.human_motion.enabled),
         )
         validate_controller_cfg(self.controller_cfg)
         self.n_horizon = int(cfg.solver.n_horizon)
@@ -144,6 +153,25 @@ class AcadosNMPCPolicy(BasePolicy):
         self._validate_predictor_response_match()
         self._validate_predictor_controller_match()
         self._field_indices = self._validate_and_index_fields()
+        self.human_motion_method = (
+            getattr(cfg.human_motion, "method", "measured_velocity")
+            if cfg.human_motion.enabled else "reactive"
+        )
+        if self.human_motion_method not in {"reactive", "measured_velocity", "augment_random_jerk", "oracle_sine"}:
+            raise ValueError("human_motion.method must be measured_velocity, augment_random_jerk, or oracle_sine.")
+        if cfg.human_motion.enabled and self.human_motion_method == "reactive":
+            raise ValueError("Use human_motion.enabled=false to select reactive control.")
+        self._human_preview_offsets_s = torch.arange(
+            self.reference_base_offset + self.n_horizon + 1, device=self.device, dtype=torch.float32
+        ) * self.step_dt
+        self.human_velocity_preview = torch.zeros(
+            (self.num_envs, self._human_preview_offsets_s.numel()), device=self.device, dtype=torch.float32
+        )
+        self.human_velocity_measurement = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+        self.human_estimator = (
+            AugmentRandomJerkEstimator(cfg.human_motion.arj, cfg.model, num_envs, self.device, self.step_dt)
+            if self.human_motion_method == "augment_random_jerk" else None
+        )
 
         build_root = Path(cfg.build_root).expanduser()
         if not build_root.is_absolute():
@@ -178,6 +206,11 @@ class AcadosNMPCPolicy(BasePolicy):
         self.policy_wall_time = torch.zeros((self.num_envs,), device=self.device)
 
     @property
+    def human_velocity_preview_offsets_s(self) -> torch.Tensor:
+        """Offsets requested from an external Oracle; callers cannot mutate the grid."""
+        return self._human_preview_offsets_s.clone()
+
+    @property
     def consumed_observation_fields(self) -> tuple[str, ...]:
         """Named fields actually read by this policy."""
         ordered = [*LEGACY_OBSERVATION_FIELDS]
@@ -203,6 +236,10 @@ class AcadosNMPCPolicy(BasePolicy):
         self.controller.reset(id_list)
         self.state_predictor.reset(ids)
         self.human_velocity_z_used[ids] = 0.0
+        self.human_velocity_preview[ids] = 0.0
+        self.human_velocity_measurement[ids] = 0.0
+        if self.human_estimator is not None:
+            self.human_estimator.reset(ids)
         self.model_state[ids] = 0.0
         self.action[ids] = 0.0
         self.reference_pg[ids] = 0.0
@@ -239,15 +276,18 @@ class AcadosNMPCPolicy(BasePolicy):
         if not torch.all(torch.isfinite(raw)):
             raise ValueError("AcadosNMPCPolicy observation must be finite.")
 
-        human_velocity_z = self._human_velocity_input(extras)
         legacy = raw[:, self._field_indices["legacy"]]
+        human_velocity_z = self._prepare_human_preview(legacy, extras)
+        human_input = {"human_velocity_z": human_velocity_z}
+        if self.human_motion_method in {"augment_random_jerk", "oracle_sine"}:
+            human_input = {"human_velocity_sequence": self.human_velocity_preview[:, :self.reference_base_offset + 1]}
         if self.state_predictor.active:
             delay_refs = raw[:, self._field_indices["predictor_pg"]]
             model_observation = self.state_predictor.predict(
-                legacy, reference_positions=delay_refs, human_velocity_z=human_velocity_z
+                legacy, reference_positions=delay_refs, **human_input
             )
         else:
-            model_observation = self.state_predictor.predict(legacy, human_velocity_z=human_velocity_z)
+            model_observation = self.state_predictor.predict(legacy, **human_input)
 
         state = torch.stack(
             (
@@ -272,7 +312,7 @@ class AcadosNMPCPolicy(BasePolicy):
         parameters[..., 3] = float(self.cfg.response.gain)
         parameters[..., 4] = float(self.cfg.response.bias)
         if self.cfg.human_motion.enabled:
-            parameters[..., 5] = self.human_velocity_z_used[:, None]
+            parameters[..., 5] = self.human_velocity_preview[:, self.reference_base_offset:]
 
         try:
             result = self.controller.solve(
@@ -343,10 +383,42 @@ class AcadosNMPCPolicy(BasePolicy):
             raise ValueError('human_motion.enabled requires extras["human_motion"]["velocity_z"] as a tensor.')
         if value.shape not in ((self.num_envs,), (self.num_envs, 1)):
             raise ValueError("human_motion.velocity_z must have shape (num_envs,) or (num_envs, 1).")
+        if value.is_complex():
+            raise ValueError("human_motion.velocity_z must be real.")
         value = value.to(device=self.device, dtype=torch.float32).reshape(self.num_envs)
         if not torch.all(torch.isfinite(value)):
             raise ValueError("human_motion.velocity_z must be finite.")
         self.human_velocity_z_used.copy_(value)
+        return self.human_velocity_z_used
+
+    def _prepare_human_preview(self, legacy: torch.Tensor, extras: dict | None) -> torch.Tensor | None:
+        measurement = self._human_velocity_input(extras)
+        if measurement is None:
+            self.human_velocity_preview.zero_()
+            self.human_velocity_measurement.zero_()
+            return None
+        self.human_velocity_measurement.copy_(measurement)
+        if self.human_estimator is not None:
+            self.human_estimator.update(legacy, measurement)
+            preview = self.human_estimator.preview_velocity(self._human_preview_offsets_s)
+        elif self.human_motion_method == "oracle_sine":
+            section = extras["human_motion"]
+            preview = section.get("velocity_command_preview")
+            offsets = section.get("preview_offsets_s")
+            if not isinstance(preview, torch.Tensor) or preview.shape != self.human_velocity_preview.shape or preview.is_complex():
+                raise ValueError("human_motion.velocity_command_preview must have shape (num_envs, D+N+1) and be real.")
+            if not isinstance(offsets, torch.Tensor) or offsets.shape != self._human_preview_offsets_s.shape or offsets.is_complex():
+                raise ValueError("human_motion.preview_offsets_s must match the policy preview grid.")
+            preview = preview.to(device=self.device, dtype=torch.float32)
+            offsets = offsets.to(device=self.device, dtype=torch.float32)
+            if not torch.isfinite(preview).all() or not torch.isfinite(offsets).all():
+                raise ValueError("human_motion Oracle preview and offsets must be finite.")
+            if not torch.allclose(offsets, self._human_preview_offsets_s, rtol=0.0, atol=1e-7):
+                raise ValueError("human_motion.preview_offsets_s must match the policy preview grid.")
+        else:
+            preview = measurement[:, None].expand_as(self.human_velocity_preview)
+        self.human_velocity_preview.copy_(preview)
+        self.human_velocity_z_used.copy_(self.human_velocity_preview[:, 0])
         return self.human_velocity_z_used
 
     def _copy_result_diagnostics(self, result: Any, status: torch.Tensor, fallback: torch.Tensor) -> None:
@@ -372,6 +444,10 @@ class AcadosNMPCPolicy(BasePolicy):
                 (self.num_envs,), float(self.cfg.human_motion.enabled), device=self.device
             ),
             "acados_nmpc_human_velocity_z_used": self.human_velocity_z_used,
+            "policy_human_velocity_measurement_z": self.human_velocity_measurement,
+            "policy_human_velocity_preview": self.human_velocity_preview,
+            "policy_human_preview_offsets_s": self._human_preview_offsets_s.expand(self.num_envs, -1),
+            **(self.human_estimator.get_state() if self.human_estimator is not None else {}),
             "acados_nmpc_state_pb": self.model_state[:, 0],
             "acados_nmpc_state_vb": self.model_state[:, 1],
             "acados_nmpc_state_theta": self.model_state[:, 2],
@@ -409,7 +485,18 @@ class AcadosNMPCPolicy(BasePolicy):
             "parameter_fields": list(parameter_fields(self.controller_cfg)),
             "parameter_dimension": parameter_dimension(self.controller_cfg),
             "human_motion_enabled": self.cfg.human_motion.enabled,
-            "human_motion_assumption": "constant_velocity" if self.cfg.human_motion.enabled else "zero_velocity",
+            "human_motion_method": self.human_motion_method,
+            "human_motion_assumption": {
+                "reactive": "zero_velocity", "measured_velocity": "constant_velocity",
+                "augment_random_jerk": "augmented_random_jerk_conditional_mean", "oracle_sine": "sine_command_preview",
+            }[self.human_motion_method],
+            "human_preview_discretization": "control_step_left_endpoint_hold",
+            "human_preview_source": {
+                "reactive": "zero", "measured_velocity": "current_measured_joint_velocity",
+                "augment_random_jerk": "causal_ukf_conditional_mean",
+                "oracle_sine": "manager_sine_velocity_command_preview",
+            }[self.human_motion_method],
+            "human_preview_offsets_s": self._human_preview_offsets_s.detach().cpu().tolist(),
             "human_motion_measurement_source": 'extras["human_motion"]["velocity_z"] (current manager human_vel_z)',
             "effective_horizon": self.n_horizon,
             "reference_base_offset": self.reference_base_offset,
@@ -428,6 +515,8 @@ class AcadosNMPCPolicy(BasePolicy):
             if isinstance(value, torch.Tensor):
                 setattr(self, name, value.to(device=device))
         self.state_predictor.to(device)
+        if self.human_estimator is not None:
+            self.human_estimator.to(device)
         self.device = device
         return self
 
