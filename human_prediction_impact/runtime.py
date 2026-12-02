@@ -10,8 +10,8 @@ import time
 import numpy as np
 import torch
 
-from .storage import (COMMAND_FIELDS, HUMAN_FIELDS, PAIR_FIELDS, PREDICTED_FIELDS,
-                      CompactWriter, SpaceBudget, reconstruct_preview, write_json)
+from .storage import (COMMAND_FIELDS, HUMAN_FIELDS, OU_FIELD, PREDICTED_FIELDS, CompactWriter, SpaceBudget,
+                      pairing_fields, reconstruct_preview, sine_preview_parameters, write_json)
 from .execution_progress import report_progress as _hpi_progress
 
 
@@ -46,13 +46,16 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
     observations, infos = env.reset()
     policy.reset()
     human = base.robustness.human_behavior
-    if task.get("preflight"):
+    mode = protocol.get("human_behavior", "sine")
+    if mode != "sine" and (human.mode != mode or not human.active):
+        raise ValueError(f"Expected active {mode} human, got {human.mode} (active={human.active})")
+    if mode == "sine" and task.get("preflight"):
         configure_preflight_corners(human, protocol)
         infos["step"] = base._step_extras()
     initial = {key: array(value) for key, value in infos["step"].items()
                if isinstance(value, torch.Tensor) and value.ndim == 1}
     initial["observations"] = array(observations["policy"][:, :11])
-    for key in PAIR_FIELDS:
+    for key in pairing_fields(mode):
         if key not in initial:
             raise ValueError(f"Missing pairing input {key}")
     if "trajectory_type_id" not in initial:
@@ -73,6 +76,9 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
                 "termination_reason_bits": {"theta_limit": 1, "ball_bounds": 2, "tracking_error": 4,
                                             "time_limit": 8, "other_terminal": 16},
                 "resolved_policy": resolved}
+    if mode != "sine":
+        metadata.update(ou_seed=seed ^ 0x485049, ou_stream_version=protocol["ou_stream_version"])
+    sine_params = sine_preview_parameters(metadata["method"], initial)
     study = Path(options["study"])
     budget_cfg = json.loads((study / "budget.json").read_text())
     budget = SpaceBudget(study, budget_cfg["limit_bytes"], budget_cfg["reserve_bytes"])
@@ -86,7 +92,11 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
     log_times = []
     preview_max_error = 0.0
     completed = False
+    previous_generator = base.robustness.human_ou_generator if mode != "sine" else None
     try:
+        if mode != "sine":
+            # A whole batch per control interval, independent of other rows' resets.
+            base.robustness.human_ou_generator = torch.Generator(device=base.device).manual_seed(metadata["ou_seed"])
         _hpi_progress("rollout", step=0)
         for step in range(base.max_episode_length):
             old_active = writer.active.copy()
@@ -120,8 +130,7 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
                 preview = reconstruct_preview(
                     metadata["method"], row["human_measurement"], offsets,
                     arj_state=row.get("arj_state"), lambda_j=metadata["lambda_j"],
-                    amplitude=initial["human_sine_velocity_amplitude"], period=initial["human_sine_period_s"],
-                    phase=initial["human_sine_phase_rad"],
+                    **sine_params,
                     time_s=np.full(base.num_envs, step * base.cfg.decimation * base.physics_dt))
                 expected = array(state["policy_human_velocity_preview"])
                 np.testing.assert_allclose(preview[old_active], expected[old_active], rtol=1e-6, atol=1e-6)
@@ -147,6 +156,8 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
             row["termination_reason"] = reason
             for key in (*HUMAN_FIELDS, *COMMAND_FIELDS):
                 row[key] = array(post[key])
+            if mode != "sine":
+                row[OU_FIELD] = array(post[OU_FIELD])
             active_tensor = torch.as_tensor(old_active, device=base.device)
             collector.update({"pb": post["transition_observation"][:, 0], "pg": post["transition_observation"][:, 9]},
                              terminated & active_tensor, truncated & active_tensor,
@@ -189,6 +200,9 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
             except Exception:
                 pass  # retain committed HDF5 chunks; preserve original exception
         raise
+    finally:
+        if mode != "sine":
+            base.robustness.human_ou_generator = previous_generator
     np.savez_compressed(output / "benchmark_episodes.npz", **episode_metrics)
     write_json(output / "runtime.json", {"rollout_wall_s": time.perf_counter()-wall_started,
                                         "logging_wall_s": log_times, "preview_max_abs_error": preview_max_error,

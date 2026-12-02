@@ -1,0 +1,36 @@
+# Applied to the unified constant-target plant in both study designs.
+shared:
+  human_ou_enabled: true
+  external_disturbance_ou_mu: 0.0
+  external_disturbance_ou_sigma_range: [0.01, 0.05]
+  human_vel_max_acc: 0.5
+  human_pos_feedback_sample: true
+  human_pos_k_base_min: 2.0
+  human_pos_k_base_max: 4.0
+  human_pos_deadzone_min: 0.03
+  human_pos_deadzone_max: 0.08
+  human_pos_corr_tau_min: 0.0
+  human_pos_corr_tau_max: 0.01
+  human_pos_corr_max: 1.0
+cooperative:
+  external_disturbance_ou_theta_range: [0.5, 1.0]
+  external_disturbance_ou_clip: 0.03
+  human_behavior_cooperative_wc: 1.0
+  human_behavior_cooperative_wd: 0.0
+  human_angle_kp_min: 0.2
+  human_angle_kp_max: 0.5
+  human_angle_ti_min: 1.0
+  human_angle_ti_max: 3.0
+  human_angle_td_min: 0.6
+  human_angle_td_max: 0.9
+  human_angle_max_theta_change_deg: 0.1
+  human_vel_kp_min: 2.0
+  human_vel_kp_max: 5.0
+  human_vel_ti: 1000.0
+  human_vel_td: 0.0
+random-walk:
+  # Human settings from logs/human_drone_collaboration/reactive_control/random_human_vel_0.1.
+  external_disturbance_ou_theta_range: [0.1, 0.3]
+  external_disturbance_ou_clip: 0.10
+  human_behavior_random_walk_wc: 0.0
+  human_behavior_random_walk_wd: 0.0

@@ -1,4 +1,4 @@
-"""Audit joint delay/response execution on the four small preflight episodes."""
+"""Audit sampled human motion, preview timing and command delay on preflight episodes."""
 from __future__ import annotations
 
 import json
@@ -6,6 +6,39 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+
+from ..storage import OU_FIELD
+
+
+def _check_composite(f: h5py.File, cfg: dict) -> None:
+    mode, params = cfg["human_behavior"], cfg["human_parameters"]
+    initial, data = f["initial"], f["data"]
+    ranges = {"human_ou_theta": params["external_disturbance_ou_theta_range"],
+              "human_ou_sigma": params["external_disturbance_ou_sigma_range"]}
+    for key in params:
+        if key.endswith("_min"):
+            ranges[key[:-4]] = (params[key], params[key[:-4]+"_max"])
+    weights = "human_behavior_" + mode.replace("-", "_")
+    fixed = {"human_enabled": 1, "human_behavior_type_id": 0 if mode == "cooperative" else 1,
+             "human_behavior_wc": params[weights+"_wc"], "human_behavior_wd": params[weights+"_wd"],
+             "human_vel_max_acc": params["human_vel_max_acc"]}
+    for key, value in fixed.items():
+        np.testing.assert_array_equal(initial[key][:], np.float32(value))
+    for key, (low, high) in ranges.items():
+        values = initial[key][:]
+        if not np.all((np.float32(low) <= values) & (values <= np.float32(high))):
+            raise ValueError(f"Preflight: {key} outside sampled range")
+    lengths = f["lengths"][:]
+    cmd = data["human_target_vel_z"][:]
+    valid = np.arange(len(cmd))[:, None] < lengths
+    if not all(np.isfinite(data[k][:][valid]).all() for k in (OU_FIELD, "human_vel_z", "human_acc_z",
+                                                               "human_pos_z", "human_target_vel_z")):
+        raise ValueError("Preflight: nonfinite human motion")
+    if np.any(np.abs(data[OU_FIELD][:][valid]) > np.float32(params["external_disturbance_ou_clip"])):
+        raise ValueError("Preflight: OU drift exceeds clip")
+    delta = np.diff(cmd, axis=0, prepend=initial["human_target_vel_z"][:][None])
+    if np.any(np.abs(delta[valid]) > params["human_vel_max_acc"] / cfg["control_hz"] + 1e-6):
+        raise ValueError("Preflight: human command exceeds acceleration bound")
 
 
 def verify_grid_preflight(attempt: Path, cfg: dict, condition: dict) -> None:
@@ -18,14 +51,18 @@ def verify_grid_preflight(attempt: Path, cfg: dict, condition: dict) -> None:
 
     with h5py.File(attempt / "rollout.h5") as f:
         initial, data = f["initial"], f["data"]
-        np.testing.assert_array_equal(initial["human_sine_velocity_amplitude"][:],
-                                      np.repeat(np.float32(cfg["amplitude_range"]), 2))
-        np.testing.assert_array_equal(initial["human_sine_period_s"][:], np.tile(np.float32(cfg["period_s_range"]), 2))
+        if cfg.get("human_behavior", "sine") == "sine":
+            np.testing.assert_array_equal(initial["human_sine_velocity_amplitude"][:],
+                                          np.repeat(np.float32(cfg["amplitude_range"]), 2))
+            np.testing.assert_array_equal(initial["human_sine_period_s"][:], np.tile(np.float32(cfg["period_s_range"]), 2))
+        else:
+            _check_composite(f, cfg)
         delays = initial["delay_step"][:]
         taus = initial["velocity_response_tau_s"][:] * 1000
         np.testing.assert_array_equal(delays, delays.astype(int))
-        if not (np.all(np.abs(delays-delay) <= cfg["delay_jitter"]) and
-                np.all(np.abs(taus-condition["tau_ms"]) <= cfg["tau_jitter_ms"] + 1e-4)):
+        delay_width = cfg["delay_jitter"] if delay else 0
+        tau_width = cfg["tau_jitter_ms"] + 1e-4 if condition["tau_ms"] else 0
+        if not (np.all(np.abs(delays-delay) <= delay_width) and np.all(np.abs(taus-condition["tau_ms"]) <= tau_width)):
             raise ValueError("Grid preflight: sampled delay or response tau outside its cell")
         # Only compare boundaries for which the queued command originated in
         # this episode. HDF5 retains the terminal transition before autoreset.

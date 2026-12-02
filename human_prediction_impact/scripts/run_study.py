@@ -24,8 +24,9 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from human_prediction_impact.protocol import (DEFAULT_CONFIG, GRID_CONFIG, GRID_DESIGN, METHODS, ROOT, fingerprint,
-                                              generate_configs, load_protocol, preflight_tasks, tasks)
+from human_prediction_impact.protocol import (DEFAULT_CONFIG, GRID_CONFIG, GRID_DESIGN, HUMAN_BEHAVIORS, ROOT,
+                                              fingerprint, generate_configs, load_protocol, preflight_tasks,
+                                              study_methods, tasks)
 from human_prediction_impact.storage import (GIB, SpaceBudget, complete_artifacts, mark_complete,
                                              tree_bytes, verify_pairing, write_json)
 from human_prediction_impact.process_supervisor import ProgressTimeout, ShutdownSettings, run_supervised
@@ -57,6 +58,25 @@ LEGACY_GRID_MIGRATION = {
         "66223f2e8fd7f9b5163be4dd38ebda424d9643e6f8e5999ba873c7f65cb05005",
         "51f48d3f354d48d40f3fc6a0c87b647f3f03fdd495089fe1ac816928977d10f2"),
 }
+
+# Exact scientific source inventories for the reviewed sine-only continuation.
+# These omit only RESUME_LAUNCHER_FILES, already covered by the launcher rule.
+# The generated plant and run configs were compared with all 64 + 36 archived runs.
+SINE_PROFILE_MIGRATION = {
+    # Single-factor snapshots before and after the grid extension.
+    "7becc24ff10e8c108172fbc9045daac4324c2bf7616872a21f16f1205ee2dbd3":
+        "444feac4f602f7758d988f48154991f68aaf97d8f2f5bb02cbfdfe4b18df3821",
+    "1c73f6a084cbe076099a1ac6fe4f87a943ef17ef288b7af68b0f8611a5be7545":
+        "444feac4f602f7758d988f48154991f68aaf97d8f2f5bb02cbfdfe4b18df3821",
+    # Delay × response grid.
+    "68f1e975348879f94137dea07a912a39b9dd9a3e562f3ffa1a251dd0c2c1e5d1":
+        "8c829ad8bb770cfb91e9872c47df094f3f79fe8bca3229e3cbcd16d8975a83b2",
+}
+
+
+def scientific_inventory(hashes: dict) -> str:
+    sources = {k: v for k, v in hashes.items() if k not in RESUME_LAUNCHER_FILES}
+    return hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()
 
 
 def progress_only_change(study: Path, relative: str, previous_hash: str | None) -> bool:
@@ -122,7 +142,9 @@ def read_study(study: Path, cfg: dict, hashes: dict, identity: str | None = None
                          if (previous.get(name), hashes.get(name)) == pair}
     incompatible -= {name for name in incompatible & PROGRESS_INSTRUMENTED_FILES
                      if progress_only_change(study, name, previous.get(name))}
-    if incompatible:
+    audited_sine = (cfg.get("human_behavior", "sine") == "sine"
+                    and SINE_PROFILE_MIGRATION.get(scientific_inventory(previous)) == scientific_inventory(hashes))
+    if incompatible and not audited_sine:
         raise ValueError("Experiment source changed; cannot resume this study. Use a new study. Files: "
                          + ", ".join(sorted(incompatible)))
     return manifest, changes
@@ -223,7 +245,7 @@ def estimate_remaining_bytes(study: Path, manifest: dict, cfg: dict) -> int | No
         if task.get("status") == "complete":
             summary = json.loads((study / task["completed_path"] / "summary.json").read_text())
             sizes.setdefault(task["method"], []).append(summary["raw_bytes"])
-    if len(sizes) < len(METHODS):
+    if len(sizes) < len(study_methods(cfg)):
         return None
     remaining = 0
     for task in manifest["tasks"]:
@@ -297,14 +319,16 @@ def _run_attempt(study: Path, task: dict, cfg: dict, manifest: dict, env: dict,
         task["process_wall_s"] = invoke(command, env, attempt / "console.log", budget)
         from human_prediction_impact.evaluation.analyze import analyze_run
         analyze_run(attempt)
-        if task.get("preflight") and cfg.get("design") == GRID_DESIGN:
+        mode = cfg.get("human_behavior", "sine")
+        if task.get("preflight") and (cfg.get("design") == GRID_DESIGN or mode != "sine"):
             from human_prediction_impact.evaluation.grid_preflight import verify_grid_preflight
             verify_grid_preflight(attempt, cfg, task["condition"])
-        if not task.get("preflight"):
-            peers = [p for p in manifest["tasks"] if p["condition"] == task["condition"]
+        if not task.get("preflight") or mode != "sine":
+            group = manifest["preflight"] if task.get("preflight") else manifest["tasks"]
+            peers = [p for p in group if p["condition"] == task["condition"]
                      and p["id"] != task["id"] and p.get("status") == "complete"]
             for peer in peers:
-                verify_pairing(study / peer["completed_path"], attempt)
+                verify_pairing(study / peer["completed_path"], attempt, mode)
         budget.check()
         mark_complete(attempt, identity + ":" + task["id"])
         task.update(status="complete", completed_path=str(attempt.relative_to(study)))
@@ -421,6 +445,8 @@ def launch(cfg: dict, study: Path, identity: str, hashes: dict, env: dict, runti
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--design", choices=("single_factor", GRID_DESIGN), default="single_factor")
+    parser.add_argument("--human-behavior", choices=HUMAN_BEHAVIORS,
+                        help="Human model (default sine; on resume, use the saved model)")
     parser.add_argument("--config", type=Path, help="Protocol YAML (on resume, defaults to the saved protocol)")
     parser.add_argument("--resume", type=Path,
                         help="Continue an existing study directory after protocol, source, and artifact checks")
@@ -440,7 +466,11 @@ def main(argv=None) -> int:
     if study is not None and not (study / "manifest.yaml").is_file():
         raise ValueError(f"Cannot resume study: missing {study / 'manifest.yaml'}")
     default_config = GRID_CONFIG if args.design == GRID_DESIGN else DEFAULT_CONFIG
-    cfg = load_protocol(args.config or (study / "protocol_resolved.yaml" if study else default_config))
+    config_path = args.config or (study / "protocol_resolved.yaml" if study else default_config)
+    cfg = load_protocol(config_path, human_behavior=None if study else args.human_behavior)
+    mode = cfg.get("human_behavior", "sine")
+    if args.human_behavior and args.human_behavior != mode:
+        raise ValueError(f"Human behavior mismatch: saved {mode}, requested {args.human_behavior}")
     if args.design != cfg.get("design", "single_factor"):
         raise ValueError(f"Study design mismatch: this entry point expects {args.design}")
     identity, hashes = fingerprint(cfg)
@@ -461,7 +491,13 @@ def main(argv=None) -> int:
           f"{len(schedule)*cfg['episodes']} episodes total; 20 s each.")
     print("Preflight: " + ("skipped by request (--skip-preflight)." if args.skip_preflight
                             else f"{len(manifest['preflight'])} small runs."))
-    if args.design == GRID_DESIGN:
+    print(f"Human behavior: {mode}; methods: {', '.join(study_methods(cfg))}")
+    if mode != "sine":
+        print("OU inputs paired by control step and environment; time and storage calibrated from completed runs.")
+        if args.design != GRID_DESIGN:
+            coarse = sum(t["coarse"] for t in schedule)
+            print(f"Formal: coarse {coarse}, then remaining {len(schedule)-coarse}.")
+    elif args.design == GRID_DESIGN:
         print("Delay × response grid; initial extrapolation for 300 environments: 6.1 h, 1.17 GiB raw HDF5.")
     else:
         coarse = sum(t["coarse"] for t in schedule)

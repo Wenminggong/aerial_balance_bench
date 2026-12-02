@@ -3,13 +3,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import h5py
 import numpy as np
 
-from ..protocol import METHODS, Condition, conditions
-from ..storage import PAIR_FIELDS
+from ..protocol import METHODS, Condition, conditions, study_methods
+from ..storage import verify_pairing
 from .analyze import bootstrap_mean
-from .report import csv_rows
+from .report import csv_rows, human_motion_section
 
 # Scale fractions to percentages before taking differences (percentage points).
 METRICS = {
@@ -20,38 +19,24 @@ METRICS = {
 LABELS = ("Reactive", "Measured", "ARJ", "Oracle")
 
 
-def _pairing_fields(attempt: Path, condition: Condition) -> dict:
-    with h5py.File(attempt / "rollout.h5", "r") as f:
-        fields = {k: f["initial"][k][:] for k in ("observations", *PAIR_FIELDS)}
-    fields["delay_step"] = fields["delay_step"].astype(np.float64) - condition.delay
-    fields["velocity_response_tau_s"] = fields["velocity_response_tau_s"].astype(np.float64) - condition.tau_ms / 1000
-    return fields
-
-
 def interaction_contrasts(study: Path, cfg: dict, rows: list, groups: dict) -> list[dict]:
     """Difference in ARJ gains across the four corners, with a verified paired CI."""
     d0, d1 = min(cfg["delay_steps"]), max(cfg["delay_steps"])
     t0, t1 = min(cfg["tau_ms"]), max(cfg["tau_ms"])
     corners = [Condition(d, tau, cfg["horizons"][0]) for d, tau in ((d1,t1),(d1,t0),(d0,t1),(d0,t0))]
     paths = {(r["condition"], r["method"]): study / r["path"] for r in rows}
-    reference = None
     reason = ""
     ready = all((c.key, m) in paths for c in corners for m in METHODS[1:3])
     if ready:
         # Within-cell identity has already been checked before either result was
         # committed. Cross-cell pairing must compare jitter, not nominal values.
-        for c in corners:
-            fields = _pairing_fields(paths[c.key, METHODS[1]], c)
-            if reference is None:
-                reference = fields
-                continue
-            for k, base in reference.items():
-                same = (base.shape == fields[k].shape and np.allclose(base, fields[k], rtol=0, atol=1e-7)
-                        if k == "velocity_response_tau_s" else np.array_equal(base, fields[k]))
-                if not same:
-                    reason = f"{c.key}: {k}"
-                    break
-            if reason:
+        first = corners[0]
+        for c in corners[1:]:
+            try:
+                verify_pairing(paths[first.key, METHODS[1]], paths[c.key, METHODS[1]],
+                               cfg.get("human_behavior", "sine"), centers=(first, c))
+            except ValueError as exc:
+                reason = f"{c.key}: {exc}"
                 break
     output = []
     for metric, sign, unit in (("failure_penalized_rmse", -1, "cm"), ("target_zone_fraction", 1, "pp")):
@@ -106,6 +91,9 @@ def render_grid_report(study: Path, manifest: dict, cfg: dict, rows: list, group
     csv_rows(study / "tables/interaction_contrasts.csv", contrasts)
     cells = conditions(cfg)
     lookup = {(r["condition"], r["method"]): r for r in rows}
+    methods = study_methods(cfg)
+    labels = LABELS[:len(methods)]
+    mode = cfg.get("human_behavior", "sine")
     text = ["# 延时与无人机响应时间的复合影响", "",
             f"已验证 {len(rows)}/{len(manifest['tasks'])} 次正式评估。预检模式为 "
             f"{manifest.get('preflight_mode', 'enabled')}。调度状态为 {manifest.get('status', 'pending')}。",
@@ -115,16 +103,16 @@ def render_grid_report(study: Path, manifest: dict, cfg: dict, rows: list, group
             "正增益表示误差减小或比例提高。目标区时间以计划的完整时长为分母，"
             "提前失败后的剩余时长按 0.5 m 位置误差计入惩罚 RMSE。", "",
             "[实验协议](protocol_resolved.yaml) · [结果及维持误差、fallback](tables/results.csv) · "
-            "[逐方法区间](tables/intervals.csv) · [格内四组配对比较](tables/paired_differences.csv) · "
+            "[逐方法区间](tables/intervals.csv) · [格内配对比较](tables/paired_differences.csv) · "
             "[人速度和延时末端状态预测误差](tables/forecast_errors.csv)"]
-    shape = (len(METHODS), len(cfg["delay_steps"]), len(cfg["tau_ms"]))
+    shape = (len(methods), len(cfg["delay_steps"]), len(cfg["tau_ms"]))
     for metric, (label, heading, scale) in METRICS.items():
         panels = np.full(shape, np.nan)
-        text.extend(["", f"## {heading}", "", "|D（步）|τ（ms）|" + "|".join(LABELS) + "|",
-                     "|---:|---:|---:|---:|---:|---:|"])
+        text.extend(["", f"## {heading}", "", "|D（步）|τ（ms）|" + "|".join(labels) + "|",
+                     "|---:" * (2+len(labels)) + "|"])
         for c in cells:
             values = []
-            for j, m in enumerate(METHODS):
+            for j, m in enumerate(methods):
                 row = lookup.get((c.key, m))
                 v = scale * row[metric] if row else np.nan
                 panels[j, cfg["delay_steps"].index(c.delay), cfg["tau_ms"].index(c.tau_ms)] = v
@@ -132,9 +120,11 @@ def render_grid_report(study: Path, manifest: dict, cfg: dict, rows: list, group
             text.append(f"|{c.delay}|{c.tau_ms}|" + "|".join(values) + "|")
         if rows:
             sign = -1 if metric == "failure_penalized_rmse" else 1
-            gains = sign * np.stack([panels[2]-panels[1], panels[3]-panels[2]])
-            for suffix, matrices, titles, is_gain in (("methods", panels, LABELS, False),
-                    ("gains", gains, ("ARJ over Measured", "Oracle over ARJ"), True)):
+            gain_pairs = [(2, 1), (3, 2)] if mode == "sine" else [(1, 0), (2, 1)]
+            gains = sign * np.stack([panels[i]-panels[j] for i,j in gain_pairs])
+            titles_gains = [f"{labels[i]} over {labels[j]}" for i,j in gain_pairs]
+            for suffix, matrices, titles, is_gain in (("methods", panels, labels, False),
+                    ("gains", gains, titles_gains, True)):
                 name = f"grid_{metric}_{suffix}.svg"
                 unit = "cm" if metric == "failure_penalized_rmse" else "pp"
                 _heatmaps(study / "figures" / name, matrices, titles, cfg,
@@ -165,6 +155,7 @@ def render_grid_report(study: Path, manifest: dict, cfg: dict, rows: list, group
         else:
             result = f"{r['estimate']:.3f} {r['unit']}，95% CI [{r['ci_low']:.3f}, {r['ci_high']:.3f}]"
         text.append(f"- {METRICS[r['metric']][1]}：{result}。")
-    text.extend(["", "[交互量与配对核验](tables/interaction_contrasts.csv)。结果适用于本次正弦人行为、"
+    text.extend(["", f"[交互量与配对核验](tables/interaction_contrasts.csv)。结果适用于本次 {mode} 人行为、"
                  f"seed={cfg['seed']} 和所测正延时、正响应时间范围。"])
+    text += human_motion_section(cfg, rows, forecast_rows)
     (study / "report.md").write_text("\n".join(text)+"\n")

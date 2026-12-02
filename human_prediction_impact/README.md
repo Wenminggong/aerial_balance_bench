@@ -4,6 +4,39 @@
 
 本目录提供实验工具，**实现阶段不运行 Isaac 预检或正式实验**。下列完整运行命令由使用者主动执行。
 
+## 选择人行为
+
+从仓库根目录运行，每条命令独立启动一种人行为和一种设计。
+
+```bash
+bash human_prediction_impact/run_all.sh --human-behavior random-walk
+bash human_prediction_impact/run_all.sh --human-behavior cooperative
+bash human_prediction_impact/run_delay_tau_grid.sh --human-behavior random-walk
+bash human_prediction_impact/run_delay_tau_grid.sh --human-behavior cooperative
+```
+
+| 行为 | 方法 | 单因素正式评估 / 预检 | 网格正式评估 / 预检 |
+|---|---|---:|---:|
+| sine（默认） | Reactive、Measured、ARJ、Oracle | 64 / 7 | 36 / 4 |
+| cooperative 或 random-walk（每种） | Reactive、Measured、ARJ | 48 / 6 | 27 / 3 |
+
+两种新行为共 45,000 个首个 episode。每次正式评估使用 300 个环境，最长 20 s。单因素按 21 次粗扫描、27 次补充扫描执行；网格逐格执行三种方法。每个新行为的单因素预检覆盖公共条件的三种方法及 ARJ 的长延时、大 τ、短 horizon，网格预检覆盖最重组合的三种方法。加 `--dry-run` 可先核对任务清单，`--skip-preflight` 跳过本次仿真预检。结果分别位于 `results/<行为>_300_<指纹>/` 和 `results/<行为>_delay_tau_grid_300_<指纹>/`，每个 study 独立核算磁盘预算。
+
+```bash
+# STUDY_DIR 指向前一次输出的同一设计的目录。续跑自动识别保存的人行为。
+bash human_prediction_impact/run_delay_tau_grid.sh --resume "$STUDY_DIR" --skip-preflight
+```
+
+继续使用原有的完整性校验、进度监控、超时重试、进程回收和 5 s 等待。两套历史 sine 实验通过显式 `--resume` 及精确的源码版本匹配续跑。下文四种方法的运行顺序和历史耗时估算对应默认 sine 协议。
+
+### 非正弦运动参数和配对
+
+两种行为均使用 OU 均值 0、扩散系数 σ ∈ [0.01, 0.05]、命令加速度上限 0.5 m/s²，按环境采样位置回中参数。cooperative 使用已有协作 CPID、OU 系数 θ ∈ [0.5, 1.0] 和漂移限幅 0.03 m/s。random-walk 使用 θ ∈ [0.1, 0.3] 和漂移限幅 0.10 m/s。限幅作用于 OU 漂移分量，实际手速另行测量。两种实验使用各自的完整人参数快照及相同的 HPI 无人机和任务协议。[行为配置](configs/composite_humans.yaml) · [random-walk 参数来源](../logs/human_drone_collaboration/reactive_control/random_human_vel_0.1/input_env_config.yaml)
+
+评估用独立 Torch 随机数流在每个控制步按固定环境顺序生成整批标准正态输入。版本 1 的种子为 `study_seed ^ 0x485049`；其他环境的提前 reset 和 policy 的随机抽样独立于此序列。HDF5 metadata 保存种子和版本，`initial/` 保存实际采样的人参数，`data/human_ou_drift_vel_z` 保存每步 OU 状态。配对时逐环境核对初值、参数及共同有效时段（含终止步）的 OU 状态。cooperative 人的协作反馈会随控制器产生的球、梁轨迹变化。预测配对取各方法自身闭环轨迹上未来的实测手速。
+
+报告提供 Measured−Reactive、ARJ−Measured、ARJ−Reactive 三组格内差异。实测手速绝对值的 P95、最大值及各条件的末端预览误差见 `report.md`，全部提前量的手速 MAE/RMSE 和有效样本数见 `tables/forecast_errors.csv`。网格另报告 ARJ 相对 Measured 的四角交互量。
+
 ## 延时 × 响应时间网格
 
 从仓库根目录执行

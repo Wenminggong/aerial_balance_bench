@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..storage import FIELDS, PREDICTED_FIELDS, load_raw, reconstruct_preview, write_json
+from ..storage import FIELDS, PREDICTED_FIELDS, load_raw, reconstruct_preview, sine_preview_parameters, write_json
 
 
 def error_metrics(prediction, truth, mask) -> dict:
@@ -76,6 +76,7 @@ def forecasts(raw: dict) -> dict:
     state = np.concatenate([raw["observations"], np.zeros((1, n, 11), np.float32)])
     state[lengths, env] = raw["terminal_observations"]
     result = {"human_velocity": {}, "oracle_command": {}, "delay_state": None}
+    sine_params = sine_preview_parameters(meta["method"], initial)
     for lead, offset in enumerate(meta["offsets"]):
         if lead > steps:
             result["human_velocity"][str(lead)] = {"count": 0, "mae": None, "rmse": None}
@@ -88,8 +89,7 @@ def forecasts(raw: dict) -> dict:
         prediction = reconstruct_preview(
             meta["method"], raw["human_measurement"][:count], np.array([offset]),
             arj_state=raw.get("arj_state", None)[:count] if "arj_state" in raw else None,
-            amplitude=initial["human_sine_velocity_amplitude"], period=initial["human_sine_period_s"],
-            phase=initial["human_sine_phase_rad"], lambda_j=meta["lambda_j"],
+            **sine_params, lambda_j=meta["lambda_j"],
             time_s=k * meta["decimation"] * meta["physics_dt"])[..., 0]
         result["human_velocity"][str(lead)] = error_metrics(prediction, actual[lead:lead+count], mask)
         if meta["method"] == "oracle_sine":
@@ -123,6 +123,11 @@ def analyze_run(directory: Path) -> dict:
     write_json(directory / "forecast.json", prediction)
     runtime = json.loads((directory / "runtime.json").read_text())
     summary = {k: float(v[np.isfinite(v)].mean()) if np.isfinite(v).any() else None for k, v in metrics.items()}
+    if raw["metadata"].get("protocol", {}).get("human_behavior", "sine") != "sine":
+        velocity = raw["human_vel_z"]
+        valid = np.arange(len(velocity))[:, None] < raw["lengths"]
+        speed = np.abs(velocity[valid])
+        summary.update(hand_speed_p95=float(np.percentile(speed, 95)), hand_speed_max=float(speed.max()))
     control = raw["policy_wall_s"].max(axis=1)  # batch time repeated only on active envs
     env_time = raw["env_wall_s"].max(axis=1)
     summary.update(episodes=len(raw["lengths"]), control_batch_mean_s=float(control.mean()),

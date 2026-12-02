@@ -255,6 +255,8 @@ class RobustnessManager:
         self.velocity_response_sim_gain = self.velocity_response_model.sim_gain
         self.velocity_response_sim_bias = self.velocity_response_model.sim_bias
         self.human_behavior = HumanBehaviorModel(cfg, num_envs, self.device)
+        # Optional study-owned stream, independent of partial resets and policy RNG.
+        self.human_ou_generator: torch.Generator | None = None
         self.external_disturbance_enabled = self.human_behavior.enabled[:, 0]
         self.external_disturbance_vel_z = self.human_behavior.vel_cmd
         self.external_disturbance_ou_theta = self.human_behavior.ou_theta
@@ -313,10 +315,14 @@ class RobustnessManager:
     def prepare_human_step(self, env):
         """Prepare human commands for the next control interval."""
         pg, _ = env.task.get_reference(env.episode_length_buf)
+        noise = None
+        if self.human_ou_generator is not None:
+            noise = torch.randn((self.num_envs, 1), device=self.device, dtype=torch.float32,
+                                generator=self.human_ou_generator)
         self.human_behavior.prepare_step(
             env.pb - pg, env.theta,
             env.drone_rope_plank.data.joint_pos[:, env.slider_holder_joint_ids],
-            env.step_dt, env.cfg.decimation,
+            env.step_dt, env.cfg.decimation, noise=noise,
         )
 
     def get_human_velocity_command_preview(self, offsets_s: torch.Tensor) -> torch.Tensor:

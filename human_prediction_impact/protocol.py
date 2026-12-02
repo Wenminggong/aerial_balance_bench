@@ -21,13 +21,52 @@ GRID_ONLY_SOURCES = {
     Path("human_prediction_impact/evaluation/grid_preflight.py"),
 }
 METHODS = ("reactive", "measured_velocity", "augment_random_jerk", "oracle_sine")
+HUMAN_BEHAVIORS = ("sine", "cooperative", "random-walk")
+HUMAN_PROFILES = DEFAULT_CONFIG.with_name("composite_humans.yaml")
+SINE_FIELDS = ("amplitude_range", "period_s_range", "phase_rad_range", "human_max_acc")
+OU_STREAM_VERSION = 1
 
 
-def load_protocol(path: Path = DEFAULT_CONFIG) -> dict:
+def study_methods(cfg: dict) -> tuple[str, ...]:
+    return METHODS if cfg.get("human_behavior", "sine") == "sine" else METHODS[:3]
+
+
+def composite_profile(mode: str) -> dict:
+    profiles = yaml.safe_load(HUMAN_PROFILES.read_text())
+    return {**profiles["shared"], **profiles[mode]}
+
+
+def load_protocol(path: Path = DEFAULT_CONFIG, *, human_behavior: str | None = None) -> dict:
     cfg = yaml.safe_load(path.read_text())
     if not isinstance(cfg, dict):
         raise ValueError("Expected a protocol mapping")
     expected = set(yaml.safe_load(DEFAULT_CONFIG.read_text()))
+    mode = cfg.get("human_behavior", human_behavior or "sine")
+    if mode not in HUMAN_BEHAVIORS or (human_behavior is not None and mode != human_behavior):
+        raise ValueError(f"Human behavior mismatch or unknown mode: {mode!r}, requested {human_behavior!r}")
+    if mode != "sine":
+        profile = composite_profile(mode)
+        if "human_behavior" not in cfg:
+            # Expand a design template; save the active profile in full on first launch.
+            for key in SINE_FIELDS:
+                if key not in cfg:
+                    raise ValueError(f"Design template is missing {key}")
+                del cfg[key]
+            cfg.update(human_behavior=mode, human_parameters=profile, ou_stream_version=OU_STREAM_VERSION)
+        expected.difference_update(SINE_FIELDS)
+        expected.update(("human_behavior", "human_parameters", "ou_stream_version"))
+        if cfg.get("ou_stream_version") != OU_STREAM_VERSION:
+            raise ValueError("Unknown OU stream version")
+        if cfg.get("human_parameters") != profile:
+            raise ValueError(f"Human parameters differ from the versioned {mode} profile")
+        for key, value in profile.items():
+            if key.endswith("_range"):
+                if len(value) != 2 or not all(math.isfinite(v) for v in value) or not 0 <= value[0] <= value[1]:
+                    raise ValueError(f"Invalid {key}")
+            elif not math.isfinite(value) or (key.endswith("_min") and not 0 <= value <= profile[key[:-4]+"_max"]):
+                raise ValueError(f"Invalid {key}")
+    elif "human_behavior" in cfg:
+        expected.add("human_behavior")
     if cfg.get("design") == GRID_DESIGN:
         expected.add("design")
     if set(cfg) != expected:
@@ -48,13 +87,17 @@ def load_protocol(path: Path = DEFAULT_CONFIG) -> dict:
             raise ValueError(f"This study requires {key}={value}")
         if isinstance(value, list) and any(type(x) is not int for x in cfg[key]):
             raise ValueError(f"{key} requires integer levels")
-    for name in ("amplitude_range", "period_s_range", "phase_rad_range"):
+    for name in ("budget_gib", "reserve_gib"):
+        if not math.isfinite(cfg[name]) or cfg[name] <= 0:
+            raise ValueError(f"Invalid {name}")
+    if mode != "sine":
+        return cfg
+    for name in SINE_FIELDS[:3]:
         v = cfg[name]
         if len(v) != 2 or not all(math.isfinite(x) for x in v) or v[0] > v[1]:
             raise ValueError(f"Invalid {name}")
-    for name in ("human_max_acc", "budget_gib", "reserve_gib"):
-        if not math.isfinite(cfg[name]) or cfg[name] <= 0:
-            raise ValueError(f"Invalid {name}")
+    if not math.isfinite(cfg["human_max_acc"]) or cfg["human_max_acc"] <= 0:
+        raise ValueError("Invalid human_max_acc")
     if cfg["amplitude_range"][0] < 0 or cfg["period_s_range"][0] <= 0:
         raise ValueError("Amplitude must be nonnegative; period must be positive")
     if 2 * math.pi * cfg["amplitude_range"][1] / cfg["period_s_range"][0] > cfg["human_max_acc"]:
@@ -91,14 +134,15 @@ def conditions(cfg: dict) -> list[Condition]:
 def tasks(cfg: dict) -> list[dict]:
     return [{"id": f"{c.key}/{method}", "condition": asdict(c), "method": method,
              **({} if cfg.get("design") == GRID_DESIGN else {"coarse": c.coarse})}
-            for c in conditions(cfg) for method in METHODS]
+            for c in conditions(cfg) for method in study_methods(cfg)]
 
 
 def preflight_tasks(cfg: dict | None = None) -> list[dict]:
+    methods = study_methods(cfg or {})
     if cfg and cfg.get("design") == GRID_DESIGN:
-        cases = [(conditions(cfg)[-1], m) for m in METHODS]
+        cases = [(conditions(cfg)[-1], m) for m in methods]
     else:
-        cases = [(Condition(), m) for m in METHODS]
+        cases = [(Condition(), m) for m in methods]
         cases += [(Condition(delay=30), METHODS[2]), (Condition(tau_ms=500), METHODS[2]),
                   (Condition(horizon=5), METHODS[2])]
     return [{"id": f"preflight/{c.key}/{m}", "condition": asdict(c), "method": m,
@@ -108,7 +152,11 @@ def preflight_tasks(cfg: dict | None = None) -> list[dict]:
 def generate_configs(cfg: dict, task: dict, study: Path, attempt: Path) -> tuple[dict, dict]:
     c = Condition(**task["condition"])
     n = 4 if task.get("preflight") else cfg["num_envs"]
-    env = yaml.safe_load((ROOT / "environments/configs/unified_tracking_human_sine.yaml").read_text())
+    mode = cfg.get("human_behavior", "sine")
+    if task["method"] not in study_methods(cfg):
+        raise ValueError(f"Unsupported method {task['method']} for {mode}")
+    template = "unified_tracking_human_sine.yaml" if mode == "sine" else "unified_tracking_constant.yaml"
+    env = yaml.safe_load((ROOT / "environments/configs" / template).read_text())
     # Scheduling/logging belong to the generated run config, not the plant.
     env.pop("runner", None)
     env.pop("logging", None)
@@ -127,10 +175,13 @@ def generate_configs(cfg: dict, task: dict, study: Path, attempt: Path) -> tuple
              velocity_response_enabled=True, velocity_response_tau_s_range=[tau-.02, tau+.02] if tau else [0., 0.],
              velocity_response_gain_range=[1., 1.], velocity_response_bias_range=[0., 0.],
              velocity_response_noise_mode="none", velocity_response_noise_std_range=[0., 0.],
-             external_disturbance_enabled=True, human_behavior_type="sine",
-             human_sine_velocity_amplitude_range=cfg["amplitude_range"],
-             human_sine_period_s_range=cfg["period_s_range"], human_sine_phase_rad_range=cfg["phase_rad_range"],
-             human_vel_max_acc=cfg["human_max_acc"])
+             external_disturbance_enabled=True, human_behavior_type=mode)
+    if mode == "sine":
+        r.update(human_sine_velocity_amplitude_range=cfg["amplitude_range"],
+                 human_sine_period_s_range=cfg["period_s_range"], human_sine_phase_rad_range=cfg["phase_rad_range"],
+                 human_vel_max_acc=cfg["human_max_acc"])
+    else:
+        r.update(deepcopy(cfg["human_parameters"]))
     env["unified_tracking_evaluator"].update(num_eval_episodes=n, episode_length_s=cfg["episode_length_s"])
     overrides = {"build_root": str(study / "build_cache"),
                  "human_motion": {"enabled": task["method"] != "reactive",
@@ -176,8 +227,13 @@ def sha256(path: Path) -> str:
 
 def fingerprint(cfg: dict) -> tuple[str, dict[str, str]]:
     grid = cfg.get("design") == GRID_DESIGN
-    hashes = {str(p.relative_to(ROOT)): sha256(p) for p in source_files()
-              if grid or p.relative_to(ROOT) not in GRID_ONLY_SOURCES}
+    mode = cfg.get("human_behavior", "sine")
+    excluded = set() if grid else GRID_ONLY_SOURCES.copy()
+    if mode == "sine":
+        excluded.add(HUMAN_PROFILES.relative_to(ROOT))
+    else:
+        excluded.discard(Path("human_prediction_impact/evaluation/grid_preflight.py"))
+    hashes = {str(p.relative_to(ROOT)): sha256(p) for p in source_files() if p.relative_to(ROOT) not in excluded}
     digest = hashlib.sha256(json.dumps({"protocol": cfg, "sources": hashes}, sort_keys=True).encode()).hexdigest()
-    prefix = "sine_delay_tau_grid" if grid else "sine"
+    prefix = f"{mode}_delay_tau_grid" if grid else mode
     return f"{prefix}_{cfg['num_envs']}_{digest[:16]}", hashes

@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from ..protocol import GRID_DESIGN, METHODS, Condition
+from ..protocol import GRID_DESIGN, Condition, study_methods
 from ..storage import GIB, tree_bytes
 from .analyze import bootstrap_mean
 
@@ -25,11 +25,35 @@ def csv_rows(path: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
+def human_motion_section(cfg: dict, rows: list, forecasts: list) -> list[str]:
+    mode = cfg.get("human_behavior", "sine")
+    if mode == "sine":
+        return []
+    p = cfg["human_parameters"]
+    section = ["", f"## {mode} 手速", "",
+               f"OU μ={p['external_disturbance_ou_mu']}，θ ∈ {p['external_disturbance_ou_theta_range']}，"
+               f"σ ∈ {p['external_disturbance_ou_sigma_range']}，漂移限幅 {p['external_disturbance_ou_clip']} m/s。",
+               "三种方法配对初值、采样参数和共同有效步的 OU 扰动。按各自闭环轨迹的未来实测手速计算预测误差。",
+               "[各提前量的 MAE、RMSE 和有效预测对数](tables/forecast_errors.csv)。", "",
+               "P95 和最大值取自首个 episode 的有效实测手速绝对值。预测列取距当前 D+N 步的 NMPC 末端。"
+               "表中速度及误差的单位均为 m/s。", "",
+               "|条件|方法|P95|最大值|提前量（s）|手速 MAE|手速 RMSE|", "|---|---|---:|---:|---:|---:|---:|"]
+    leads = {(r["condition"], r["method"], r["lead_steps"]): r for r in forecasts if r["kind"] == "human_velocity"}
+    for row in rows:
+        lead = row["delay"] + row["horizon"]
+        endpoint = leads[row["condition"], row["method"], lead]
+        errors = [f"{endpoint[k]:.5f}" if endpoint["count"] else "—" for k in ("mae", "rmse")]
+        section.append(f"|{row['condition']}|{row['method']}|{row['hand_speed_p95']:.5f}|{row['hand_speed_max']:.5f}|"
+                       f"{lead/cfg['control_hz']:.3f}|" + "|".join(errors) + "|")
+    return section
+
+
 def generate_report(study: Path, manifest: dict, cfg: dict) -> None:
     (study / "tables").mkdir(exist_ok=True)
     (study / "figures").mkdir(exist_ok=True)
     rows, comparisons, intervals, forecast_rows = [], [], [], []
     groups = {}
+    mode = cfg.get("human_behavior", "sine")
     for task in manifest["tasks"]:
         if task.get("status") != "complete":
             continue
@@ -54,9 +78,13 @@ def generate_report(study: Path, manifest: dict, cfg: dict) -> None:
         for field, metrics in (forecasts["delay_state"] or {}).items():
             forecast_rows.append({"condition": row["condition"], "method": task["method"], "kind": "delay_state_"+field,
                                   "lead_steps": forecasts["delay_endpoint"], **metrics})
-    pairs = [(METHODS[1], METHODS[0]), (METHODS[2], METHODS[1]), (METHODS[3], METHODS[1])]
-    if cfg.get("design") == GRID_DESIGN:
-        pairs.append((METHODS[3], METHODS[2]))
+    pairs = [("measured_velocity", "reactive"), ("augment_random_jerk", "measured_velocity")]
+    if mode == "sine":
+        pairs.append(("oracle_sine", "measured_velocity"))
+        if cfg.get("design") == GRID_DESIGN:
+            pairs.append(("oracle_sine", "augment_random_jerk"))
+    else:
+        pairs.append(("augment_random_jerk", "reactive"))
     for condition, methods in groups.items():
         for candidate, baseline in pairs:
             if candidate not in methods or baseline not in methods:
@@ -86,7 +114,7 @@ def generate_report(study: Path, manifest: dict, cfg: dict) -> None:
                                            r["delay"] == 0 and r["horizon"] == 30 if sweep == "response" else
                                            r["delay"] == 0 and r["tau_ms"] == 0)]
             fig, axes = plt.subplots(1, 2, figsize=(9, 3.5), constrained_layout=True)
-            for method in METHODS:
+            for method in study_methods(cfg):
                 points = sorted([r for r in selected if r["method"] == method], key=lambda x: x[field])
                 if not points:
                     continue
@@ -115,8 +143,8 @@ def generate_report(study: Path, manifest: dict, cfg: dict) -> None:
             "", "## 实验设置", "", "```yaml", yaml.safe_dump(cfg, sort_keys=False).strip(), "```", "",
             "恒定目标 uniform[0.1,0.6] m；初始球位置同区间且距目标至少 0.05 m。",
             "环境采样 delay±2 步、tau±20 ms（零值不随机化），控制模型使用中心值。",
-            "四种方法共享代价、约束及执行响应配置。tau=0 表示零目标响应时间常数，保留物理补偿。",
-            "Oracle 是控制边界的正弦命令采样，区间内采用常值；并非实际手速的精确预览或严格性能上界。", "",
+            "各方法共享代价、约束及执行响应配置。tau=0 表示零目标响应时间常数，保留物理补偿。",
+            *(["Oracle 是控制边界的正弦速度命令采样，区间内采用常值。"] if mode == "sine" else []), "",
             "## 结果", "", "|条件|方法|完成20s比例|RMSE(m)|失败惩罚RMSE(m)|", "|---|---|---:|---:|---:|"]
     text += [f"|{r['condition']}|{r['method']}|{r['survival']:.3f}|{r['rmse']:.5f}|{r['failure_penalized_rmse']:.5f}|" for r in rows]
     text += ["", "仅统计每个环境首个 episode，保留失败样本。失败惩罚RMSE对失败后的剩余步采用0.5m误差。",
@@ -124,15 +152,25 @@ def generate_report(study: Path, manifest: dict, cfg: dict) -> None:
              "[完整指标](tables/results.csv) · [逐点95%区间](tables/intervals.csv) · "
              "[配对差异](tables/paired_differences.csv) · [预测误差](tables/forecast_errors.csv)", "",
              "差异定义为 candidate − baseline；对于误差越低越好，对于完成率越高越好。",
-             "Bootstrap按episode重采样5000次，区间为逐点区间；只覆盖sine、单seed和本配置样本数。", "",
+             f"按 episode 重采样 {cfg['bootstrap_samples']} 次，给出逐点 95% 区间。结果覆盖 {mode}、单 seed 和本配置样本数。", "",
              "## 资源和数据", "", f"当前study占用：{tree_bytes(study)/GIB:.3f} GiB。",
              "已完成任务的进程耗时包含启动与写盘，见results.csv；控制耗时为整批wall time，不代表单环境实时性。",
              "原始数据在各runs目录的rollout.h5，60Hz、原始精度、gzip无损压缩。",
              preflight_note,
-             "每步预览由保存的测量/ARJ状态/正弦参数重建，重建验证容差rtol=atol=1e-6。",
+             "按方法从已保存的输入重建预览，验证容差 rtol=atol=1e-6。",
              "协方差与创新保存统计量；全部异常索引保留，完整异常快照每episode最多10次。",
              "配置及代码见protocol_resolved.yaml、provenance和各run的resolved_run.yaml。",
              "", f"调度状态：{manifest.get('status', 'running')}。{manifest.get('message', '')}"]
     if rows:
         text += ["", "![延时扫描](figures/delay.svg)", "![响应扫描](figures/response.svg)", "![Horizon扫描](figures/horizon.svg)"]
+    if mode != "sine":
+        text += ["", "## 目标维持和运行诊断", "",
+                 "|条件|方法|目标区时间（%）|维持 RMSE（m）|solver fallback（%）|ARJ fallback（%）|",
+                 "|---|---|---:|---:|---:|---:|"]
+        for row in rows:
+            fields = [(row["target_zone_fraction"], 100), (row["maintenance_rmse"], 1),
+                      (row["solver_fallback"], 100), (row.get("arj_fallback"), 100)]
+            values = [f"{v*scale:.4f}" if v is not None else "—" for v, scale in fields]
+            text.append(f"|{row['condition']}|{row['method']}|" + "|".join(values) + "|")
+    text += human_motion_section(cfg, rows, forecast_rows)
     (study / "report.md").write_text("\n".join(text)+"\n")

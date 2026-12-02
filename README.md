@@ -24,6 +24,10 @@ For the 36 evaluations of the delay × response grid at NMPC horizon 30, use
 `bash human_prediction_impact/run_delay_tau_grid.sh`. The same `--dry-run`,
 `--skip-preflight`, and `--resume` options are available.
 
+Both entries accept `--human-behavior cooperative` or `--human-behavior random-walk`
+to compare Reactive, Measured and ARJ in separate studies (48 single-factor or 27 grid evaluations per behavior).
+The default is the four-method sine study. See the [behavior profiles and commands](human_prediction_impact/README.md#选择人行为).
+
 - [Overview](#overview)
 - [Benchmark Design](#benchmark-design)
 - [User Guide](#user-guide)

@@ -9,7 +9,7 @@ import shutil
 import h5py
 import numpy as np
 
-from .protocol import sha256
+from .protocol import Condition, sha256
 
 GIB = 1024**3
 FIELDS = ("pb", "vb", "ab", "theta", "omega", "alpha", "drz", "vrz", "arz", "pg", "a_prev")
@@ -17,8 +17,18 @@ HUMAN_FIELDS = ("human_pos_z", "human_vel_z", "human_acc_z", "human_target_vel_z
 COMMAND_FIELDS = ("command_z", "executed_command_z", "velocity_response_input_z", "velocity_response_target_z")
 PREDICTED_FIELDS = ("pb", "vb", "theta", "omega", "vrz")
 REQUIRED_ARTIFACTS = {"rollout.h5", "summary.json", "episode_metrics.npz", "forecast.json", "resolved_run.yaml"}
-PAIR_FIELDS = ("human_sine_velocity_amplitude", "human_sine_period_s", "human_sine_phase_rad",
-               "delay_step", "velocity_response_tau_s", "velocity_response_gain", "velocity_response_bias", "pg")
+PLANT_PAIR_FIELDS = ("delay_step", "velocity_response_tau_s", "velocity_response_gain", "velocity_response_bias", "pg")
+PAIR_FIELDS = ("human_sine_velocity_amplitude", "human_sine_period_s", "human_sine_phase_rad", *PLANT_PAIR_FIELDS)
+OU_FIELD = "human_ou_drift_vel_z"
+
+
+def pairing_fields(mode: str) -> tuple[str, ...]:
+    if mode == "sine":
+        return PAIR_FIELDS
+    return (*PLANT_PAIR_FIELDS, "human_behavior_type_id", "human_enabled", "human_behavior_wc", "human_behavior_wd",
+            "human_ou_theta", "human_ou_sigma", "human_pos_k_base", "human_pos_deadzone", "human_pos_corr_tau",
+            "human_pos_ref_z", "human_vel_max_acc", "human_angle_kp", "human_angle_ti", "human_angle_td",
+            "human_angle_max_theta_change", "human_vel_kp", "human_vel_ti", "human_vel_td")
 
 
 def json_value(value):
@@ -79,11 +89,47 @@ def mark_complete(path: Path, identity: str) -> None:
     write_json(path / "complete.json", {"identity": identity, "files": files})
 
 
-def verify_pairing(first: Path, second: Path) -> None:
+def verify_pairing(first: Path, second: Path, mode: str = "sine", *,
+                   centers: tuple[Condition, Condition] | None = None) -> None:
+    """Compare first episodes; across grid cells compare offsets from their nominal plant."""
     with h5py.File(first / "rollout.h5") as a, h5py.File(second / "rollout.h5") as b:
-        for name in ("observations", *PAIR_FIELDS):
-            if not np.array_equal(a[f"initial/{name}"][:], b[f"initial/{name}"][:]):
-                raise ValueError(f"Pairing mismatch: {name}: {first} vs {second}")
+        for name in ("observations", *pairing_fields(mode)):
+            x, y = a[f"initial/{name}"][:], b[f"initial/{name}"][:]
+            if x.shape != y.shape:
+                raise ValueError(f"Pairing mismatch: {name} shape {x.shape} vs {y.shape}")
+            if centers and name == "velocity_response_tau_s":
+                x = x.astype(np.float64) - centers[0].tau_ms / 1000
+                y = y.astype(np.float64) - centers[1].tau_ms / 1000
+                same = np.isclose(x, y, atol=1e-7, rtol=0)
+            elif centers and name == "delay_step":
+                same = (x - centers[0].delay) == (y - centers[1].delay)
+            else:
+                same = x == y
+            if not np.all(same):
+                idx = np.argwhere(~same)[0, 0]
+                raise ValueError(f"Pairing mismatch: {name} env={idx}: {first} vs {second}")
+        if mode != "sine":
+            left, right = (json.loads(file.attrs["metadata"]) for file in (a, b))
+            if any(meta["protocol"]["human_behavior"] != mode for meta in (left, right)):
+                raise ValueError("Pairing mismatch: human_behavior")
+            for key in ("ou_seed", "ou_stream_version"):
+                if left[key] != right[key]:
+                    raise ValueError(f"Pairing mismatch: {key}")
+            common = np.minimum(a["lengths"][:], b["lengths"][:])
+            for start in range(0, int(common.max()), 120):
+                end = min(start + 120, int(common.max()))
+                valid = np.arange(start, end)[:, None] < common
+                mismatch = (a[f"data/{OU_FIELD}"][start:end] != b[f"data/{OU_FIELD}"][start:end]) & valid
+                if mismatch.any():
+                    step, env = np.argwhere(mismatch)[0]
+                    raise ValueError(f"Pairing mismatch: {OU_FIELD} env={env} step={start+step+1}: {first} vs {second}")
+
+
+def sine_preview_parameters(method: str, initial: dict) -> dict:
+    if method != "oracle_sine":
+        return {}
+    return {"amplitude": initial["human_sine_velocity_amplitude"], "period": initial["human_sine_period_s"],
+            "phase": initial["human_sine_phase_rad"]}
 
 
 class DiagnosticStats:
