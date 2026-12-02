@@ -1,0 +1,11 @@
+template: online_human_intent_control/configs/raw_velocity_500_alpha03.yaml
+seed: 2027
+episodes: 100
+fixed_weights: [0.30, 0.50, 0.75, 0.90, 1.00]
+fixed_seconds: 30
+switch_seconds: 40
+goal_switch:
+  seconds: 20
+  min_jump_m: 0.10
+bootstrap_seed: 20261202
+bootstrap_replicates: 2000

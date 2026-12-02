@@ -38,6 +38,10 @@ def run_loop(env, policy, resolved: dict, recorder: RolloutRecorder, *, is_runni
     base_env = env.unwrapped
     observations, infos = env.reset()
     policy.reset()
+    switch = None
+    if "goal_switch" in resolved["experiment"]:
+        from .goal_switch import HiddenGoalSwitch
+        switch = HiddenGoalSwitch(resolved, base_env, recorder.episode_id)
     runner = resolved["experiment"]["runner"]
     target = runner["target_episodes"]
     max_steps = runner.get("max_steps") or math.ceil(target / base_env.num_envs) * base_env.max_episode_length
@@ -57,6 +61,8 @@ def run_loop(env, policy, resolved: dict, recorder: RolloutRecorder, *, is_runni
             actions = policy.act({"policy": safe}, current_human_extras(human))
         state = tensor_fields(policy.get_state())
         robot_observation = numpy_copy(policy.robot_observation)
+        if switch is not None:
+            switch.before_transition(base_env)
         next_observations, reward, terminated, truncated, infos = env.step(actions)
         done = numpy_copy(terminated | truncated).astype(bool)
         valid = ~first_done if first_only else np.ones(base_env.num_envs, dtype=bool)
@@ -75,6 +81,8 @@ def run_loop(env, policy, resolved: dict, recorder: RolloutRecorder, *, is_runni
                "terminated": numpy_copy(terminated), "truncated": numpy_copy(truncated),
                "current_human_velocity": numpy_copy(human), **state,
                **{"step_" + key: value for key, value in tensor_fields(infos["step"]).items()}}
+        if switch is not None:
+            row["schedule_second_goal"] = numpy_copy(switch.second)
         if first_only:
             row["sample_valid"] = valid.copy()
         recorder.append(row)  # Preserve the physical transition even on an estimator exception.
@@ -96,6 +104,8 @@ def run_loop(env, policy, resolved: dict, recorder: RolloutRecorder, *, is_runni
                 policy.finish_episodes(np.flatnonzero(done), numpy_copy(terminated).astype(bool))
             policy.reset(done_ids)
         recorder.advance(done)
+        if switch is not None and done.any():
+            switch.reset(base_env, np.flatnonzero(done), recorder.episode_id)
         first_done |= done
         observations = next_observations
         if runner.get("render", False):

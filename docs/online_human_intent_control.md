@@ -854,3 +854,23 @@ window average 以每次转移后的球位置发布窗口均值，积满 300 帧
 降低 8.00–8.80 cm。reactive + 贝叶斯 raw 在三档取得 2.064、1.898、2.086 cm 的球 MAE。
 窗口 raw 在全部有效 follow 步请求权重 1，实际权重均在约 1.48 s 达到 0.9。
 详见[本轮中文报告](../online_human_intent_control/results/reactive_follow_500_20261201_001/comparison/report_zh.md)及[整回合差值区间](../online_human_intent_control/results/reactive_follow_500_20261201_001/comparison/contrasts.csv)。
+
+## Reactive NMPC 动作权重消融与隐藏目标切换
+
+独立实验入口 `online_human_intent_control.weight_ablation` 比较 reactive NMPC、原连续贝叶斯估计器和 follow 的七种权重设置。固定系数为 0.30、0.50、0.75、0.90、1.00，另有时间递增（4 s）和原始后验方差调度（先验方差 0.7²/12、收缩阈值 0.6）。两种动态方案从 0.3 开始，平滑时间常数 0.75 s。仅新提交的候选绝对速度参与加权。固定 0.75 根据之前独立的 reactive 归档预选。
+
+使用本项目的 Isaac Sim 与 acados 环境，将 acados 的 lib 目录追加到已有共享库搜索路径，并设置 `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1`。从仓库根目录运行以下命令。单独运行 smoke 后接 runs 时需要 `--resume`。中断的 attempt 会保留，重试使用 `--resume --retry-failed`。
+
+```bash
+python -B -m online_human_intent_control.weight_ablation --stage validate
+python -B -m online_human_intent_control.weight_ablation --stage all
+python -B -m online_human_intent_control.weight_ablation --stage report
+```
+
+协议位于 `online_human_intent_control/configs/reactive_weight_ablation_100.yaml`。可选实验字段 `goal_switch: {seconds: 20, min_jump_m: 0.10}` 将初始常值目标保持至第 1,200 次转移结束。在第 1,201 次转移的无人机动作选定之后、人的动作准备之前，runner 更新当前环境的任务目标。每个环境从初始目标两侧可行区间按长度均匀采样新目标，独立随机数流按 seed、人行为、环境及回合编号派生。policy、估计器、延迟队列、人模型和时间调度继续使用原状态。`schedule_second_goal` 仅供轨迹审计，物理转移的真实标签是 `step_pg`。
+
+正式比较使用 seed 2027，每组 100 个并行环境的首回合，固定目标 30 s 和切换目标 40 s 各 21 组。先用 seed 202699 跑 2 环境的 weak + raw 切换 smoke。默认结果根目录为 `online_human_intent_control/results/reactive_weight_ablation_100_20261202_001/`。每个正式组审核轨迹和命令，核对同场景同人档的初始状态和目标清单。可用 `--output` 指定新目录。
+
+主指标分别为 30 s 全程及切换后 20 s 的回合级球 MAE，并单列切换后前 5 s、估计误差和实际平均权重。恢复时间从切换计至球或估计首次连续 1 s 落在新目标 ±2 cm 内的确认时刻。原生成功率仍来自完整回合的 evaluator。报告包含完整回合及有效前缀的样本数、恢复者比例和整回合独立 bootstrap 差值区间。所有百分比区间和误差差值都限于单个 seed。
+
+本轮 4,200 个正式首回合均完成，全部 882 万次转移通过命令审计。在两种任务、三档行为的六个主要比较中，固定 0.50 均比全量控制降低球 MAE；raw 的实际平均权重为 0.735–0.764，六组相对固定 0.75 的球 MAE 差值区间均低于零。施加权重的时间过程与闭环表现有关。raw 与纯时间调度的六组差值区间均包含零。目标跳变后首秒，三档 raw 的估计 MAE 增加 14.58–14.90 cm，后验标准差仅增加约 0.01–0.02 cm，实际平均权重略升，随后才回落。该方差信号对突然的目标改变反应较慢。详见[中文消融报告](../online_human_intent_control/results/reactive_weight_ablation_100_20261202_001/comparison/report_zh.md)及[切换响应图](../online_human_intent_control/results/reactive_weight_ablation_100_20261202_001/comparison/switch_raw_response.png)。

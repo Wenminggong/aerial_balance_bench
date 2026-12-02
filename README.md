@@ -982,3 +982,6 @@ If you use this benchmark in your research, please cite the project paper. Repla
 ## License
 
 This project is released under the Apache License 2.0. See [LICENSE](LICENSE) for details.
+
+The [reactive velocity-weight ablation with a hidden goal switch](docs/online_human_intent_control.md#reactive-nmpc-动作权重消融与隐藏目标切换) compares five fixed weights, a time ramp and posterior-variance scheduling. Each cell uses 100 first episodes. Run `python -m online_human_intent_control.weight_ablation --stage validate` to check the 30 s and 40 s protocols.
+The [completed 4,200-episode ablation](online_human_intent_control/results/reactive_weight_ablation_100_20261202_001/comparison/report_zh.md) includes phase-specific recovery rates, weight trajectories, and episode-bootstrap intervals.

@@ -264,7 +264,7 @@ def load_experiment(path: str | Path = DEFAULT_CONFIG, overrides: dict | None = 
     original = read_yaml(path)
     cfg = merge(original, overrides or {})
     known(cfg, {"env_config", "policy_config", "env_overrides", "policy_overrides", "human_profiles",
-                "human_group", "seed", "estimator", "control", "hover", "runner", "logging", "velocity_weighting"}, "experiment")
+                "human_group", "seed", "estimator", "control", "hover", "runner", "logging", "velocity_weighting", "goal_switch"}, "experiment")
     known(cfg["runner"], {"target_episodes", "max_steps", "render", "save_rollout", "first_episode_only", "archive_profile", "estimator_workers"}, "runner")
     if not isinstance(cfg["runner"].get("first_episode_only", False), bool):
         raise ValueError("runner.first_episode_only must be boolean")
@@ -324,6 +324,10 @@ def load_experiment(path: str | Path = DEFAULT_CONFIG, overrides: dict | None = 
     positive(sim["dt"], "sim.dt")
     positive(sim["decimation"], "sim.decimation", integer=True)
     dt = sim["dt"] * sim["decimation"]
+    if "goal_switch" in cfg:
+        from .goal_switch import switch_tick
+        switch_tick(cfg["goal_switch"], dt, e["episode_length_s"],
+                    environment["unified_tracking_task"]["constant_goal_range"])
     spec, estimator_source = frozen_estimator(cfg["estimator"], path.parent)
     if "velocity_weighting" in cfg:
         from .velocity_weighting import VelocityWeightCfg, Calibration
