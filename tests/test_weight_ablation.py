@@ -57,7 +57,9 @@ def test_recovery_requires_uninterrupted_valid_second():
     assert np.isnan(times[1])
 
 
-def test_switch_transition_visibility_and_autoreset(monkeypatch):
+@pytest.mark.parametrize("method,posterior", [("bayes_continuous", "posterior_covariance"),
+                                            ("bayes_changepoint", "posterior_goal_variance")])
+def test_switch_transition_visibility_and_autoreset(monkeypatch, method, posterior):
     import baselines.acados_nmpc_policy as acados
     from test_online_human_intent_runner import FakeEnv, experiment
     from test_online_human_intent_policy import CountingController, make_online
@@ -89,12 +91,12 @@ def test_switch_transition_visibility_and_autoreset(monkeypatch):
         monkeypatch.setattr("online_human_intent_control.goal_switch.sample_goal",
                             lambda first, bounds, jump, u, fixed=value: sample_goal(first, bounds, jump, fixed))
         recorder = RolloutRecorder(2, fields(6), profile="weighted")
-        run_loop(SwitchingEnv(), make_online(method="bayes_continuous"), cfg, recorder)
+        run_loop(SwitchingEnv(), make_online(method=method), cfg, recorder)
         cases.append(recorder.arrays())
     a, b = cases
     # First environment terminates exactly at the boundary, and the new episode starts unswitched.
     np.testing.assert_allclose(a["step_pg"][:,0], [.32,.32,.35,.35])
     np.testing.assert_allclose(a["step_pg"][:2,1], [.38,.38])
     assert a["step_pg"][2,1] == a["schedule_second_goal"][2,1] != b["step_pg"][2,1]
-    for key in ("actions", "policy_estimate", "posterior_covariance"):
+    for key in ("actions", "policy_estimate", posterior):
         np.testing.assert_array_equal(a[key][:3], b[key][:3])

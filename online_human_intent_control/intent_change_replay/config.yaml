@@ -1,0 +1,11 @@
+source: online_human_intent_control/results/reactive_weight_ablation_100_20261202_001
+output: online_human_intent_control/results/intent_change_replay_20261203_001
+split_seed: 20261203
+development_ids: 30
+window_seconds: [1, 2, 5]
+holding_seconds: [10, 30, 90]
+grids: [[65, 12], [129, 24], [257, 48]]
+bootstrap_seed: 20261203
+bootstrap_draws: 2000
+steady_mae_allowance_cm: 0.5
+false_alarm_allowance: 0.05

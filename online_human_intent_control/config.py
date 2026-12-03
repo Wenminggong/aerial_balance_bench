@@ -129,6 +129,24 @@ def validate_environment_values(environment: dict):
 
 
 def frozen_estimator(cfg: dict, base: Path) -> tuple[dict, dict]:
+    if cfg["method"] == "bayes_changepoint":
+        known(cfg, {"method", "source_run", "selection_key", "changepoint_selection"}, "estimator")
+        parent = {key: cfg[key] for key in ("source_run", "selection_key")}
+        spec, source = frozen_estimator(dict(parent, method="bayes_continuous"), base)
+        selection = resolve_path(cfg.get("changepoint_selection",
+            "online_human_intent_control/results/intent_change_replay_20261203_001/protocol/selection.yaml"), base)
+        frozen = read_yaml(selection)
+        holding = positive(frozen["methods"]["changepoint"], "holding_seconds")
+        if frozen["grid"] != [129, 24] or not frozen["constraints_met"]["changepoint"]:
+            raise ValueError("Expected a validated frozen changepoint grid and feasible selection")
+        sources = selection.with_name("sources.yaml")
+        if digest(sources) != frozen["sources_sha256"] or read_yaml(sources)["settings"]["spec"] != spec:
+            raise ValueError("Blind replay response model differs from the selected online model")
+        spec = dict(spec, holding_seconds=holding, grid=frozen["grid"])
+        source.update(method=cfg["method"], variant="response_changepoint", spec=deepcopy(spec),
+                      selection_path=str(selection), selection_sha256=digest(selection),
+                      replay_sources_path=str(sources), replay_sources_sha256=digest(sources))
+        return spec, source
     known(cfg, {"method", "source_run", "selection_key"}, "estimator")
     method = cfg["method"]
     if method not in METHOD_VARIANTS:
@@ -311,7 +329,7 @@ def load_experiment(path: str | Path = DEFAULT_CONFIG, overrides: dict | None = 
     e["seed"] = cfg["seed"]
     positive(e["num_envs"], "num_envs", integer=True)
     if cfg["runner"].get("estimator_workers") is None:
-        cfg["runner"]["estimator_workers"] = 8 if cfg["estimator"]["method"] == "bayes_continuous" and e["num_envs"] >= 128 else 1
+        cfg["runner"]["estimator_workers"] = 8 if cfg["estimator"]["method"] in ("bayes_continuous", "bayes_changepoint") and e["num_envs"] >= 128 else 1
     positive(cfg["runner"]["estimator_workers"], "estimator_workers", integer=True)
     if cfg["runner"].get("first_episode_only") and cfg["runner"]["target_episodes"] != e["num_envs"]:
         raise ValueError("first_episode_only requires target_episodes == num_envs")
@@ -337,8 +355,10 @@ def load_experiment(path: str | Path = DEFAULT_CONFIG, overrides: dict | None = 
         weighting = VelocityWeightCfg(**weight_values)
         window_weight = (cfg["estimator"]["method"] == "window_average"
                          and weighting.mode in ("full", "raw") and weighting.calibration_file is None)
-        if schedule.strategy != "follow" or (cfg["estimator"]["method"] != "bayes_continuous" and not window_weight):
-            raise ValueError("Velocity weighting requires bayes_continuous / follow or window_average / follow with full or raw")
+        change_weight = (cfg["estimator"]["method"] == "bayes_changepoint"
+                         and weighting.mode in ("full", "constant", "time", "raw") and not weighting.calibration_file)
+        if schedule.strategy != "follow" or not (cfg["estimator"]["method"] == "bayes_continuous" or window_weight or change_weight):
+            raise ValueError("Velocity weighting requires bayes_continuous / follow or a supported window_average or bayes_changepoint follow schedule")
         cfg["velocity_weighting"] = asdict(weighting)
         if weighting.calibration_file:
             calibrated = Calibration(weighting.calibration_file)

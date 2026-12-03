@@ -124,12 +124,19 @@ class VelocityWeightScheduler:
         self.active_steps[ids] = 0
 
     def publish(self, diagnostics, time_s):
-        if any(not np.isfinite(diagnostics[key]).all() for key in ("covariance", "quantiles")):
+        if "goal_variance" in diagnostics:
+            self.publish_goal_summary(diagnostics["goal_variance"], diagnostics["quantiles"], time_s)
+            return
+        if not np.isfinite(diagnostics["covariance"]).all():
             raise ValueError("Nonfinite posterior diagnostic")
         var = np.asarray(diagnostics["covariance"], dtype=np.float64)[:, 0, 0]
-        quantiles = np.asarray(diagnostics["quantiles"], dtype=np.float64)
+        self.publish_goal_summary(var, diagnostics["quantiles"], time_s)
+
+    def publish_goal_summary(self, var, quantiles, time_s):
+        var = np.asarray(var, dtype=np.float64)
+        quantiles = np.asarray(quantiles, dtype=np.float64)
         if (var.shape != (self.size,) or quantiles.shape != (self.size, 7)
-                or np.any(np.diff(quantiles, axis=1) < -1e-10) or not np.isfinite(time_s).all()):
+                or not np.isfinite(quantiles).all() or np.any(np.diff(quantiles, axis=1) < -1e-10) or not np.isfinite(time_s).all()):
             raise ValueError("Invalid posterior summary shape/values")
         self.publish_variance(var, time_s)
         self.quantiles[:] = quantiles

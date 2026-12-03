@@ -8,14 +8,14 @@ import time
 import numpy as np
 import torch
 
+from .online_estimator import BRANCH_FIELDS, create
+
 try:
     from ..baselines.base_policy import BasePolicy, BasePolicyCfg
     from ..refine_offline_human_intent_estimation.methods.position import RollingMean, steps
-    from ..refine_offline_human_intent_estimation.registry import create
 except ImportError:
     from baselines.base_policy import BasePolicy, BasePolicyCfg
     from refine_offline_human_intent_estimation.methods.position import RollingMean, steps
-    from refine_offline_human_intent_estimation.registry import create
 
 from .observations import ObservationAdapter, current_human_extras, numpy_copy
 from .scheduling import TargetScheduleCfg, TargetScheduler
@@ -156,7 +156,7 @@ class OnlineIntentPolicy(BasePolicy):
         result.update(window_diagnostics)
         result.update({"posterior_" + key: np.asarray(value).copy()
                        for key, value in estimate.diagnostics.items()
-                       if key in ("quantiles", "statistics", "mean", "covariance")})
+                       if key in ("quantiles", "statistics", "mean", "covariance", "goal_variance", *BRANCH_FIELDS)})
         return result
 
     def audit_transition(self, step):

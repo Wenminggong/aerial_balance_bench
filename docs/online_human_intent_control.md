@@ -874,3 +874,31 @@ python -B -m online_human_intent_control.weight_ablation --stage report
 主指标分别为 30 s 全程及切换后 20 s 的回合级球 MAE，并单列切换后前 5 s、估计误差和实际平均权重。恢复时间从切换计至球或估计首次连续 1 s 落在新目标 ±2 cm 内的确认时刻。原生成功率仍来自完整回合的 evaluator。报告包含完整回合及有效前缀的样本数、恢复者比例和整回合独立 bootstrap 差值区间。所有百分比区间和误差差值都限于单个 seed。
 
 本轮 4,200 个正式首回合均完成，全部 882 万次转移通过命令审计。在两种任务、三档行为的六个主要比较中，固定 0.50 均比全量控制降低球 MAE；raw 的实际平均权重为 0.735–0.764，六组相对固定 0.75 的球 MAE 差值区间均低于零。施加权重的时间过程与闭环表现有关。raw 与纯时间调度的六组差值区间均包含零。目标跳变后首秒，三档 raw 的估计 MAE 增加 14.58–14.90 cm，后验标准差仅增加约 0.01–0.02 cm，实际平均权重略升，随后才回落。该方差信号对突然的目标改变反应较慢。详见[中文消融报告](../online_human_intent_control/results/reactive_weight_ablation_100_20261202_001/comparison/report_zh.md)及[切换响应图](../online_human_intent_control/results/reactive_weight_ablation_100_20261202_001/comparison/switch_raw_response.png)。
+
+## 不知道目标切换时刻的连续贝叶斯回放
+
+[估计器设计、盲回放协议与复现命令](../online_human_intent_control/intent_change_replay/README.md)描述原估计器、短滑窗估计器，以及只允许目标跳变并保留人响应增益的贝叶斯滤波器。实验读取 reactive + raw 的 600 个已归档首回合，按环境编号隔离开发与留出，分别评分后验和重建权重的响应。
+
+[本轮留出结果](../online_human_intent_control/results/intent_change_replay_20261203_001/comparison/report_zh.md)中，30 s 平均保持时间的变点模型相对原方法将切换后前 5 s 估计 MAE 降低 2.17 cm，固定目标全程 MAE 增加 0.34 cm。三秒内平滑权重回落确认率提高 9.5 个百分点，三种方法的首秒确认率都为零。
+
+## 变点贝叶斯闭环权重消融
+
+`bayes_changepoint` 将盲回放验证过的共享人响应增益滤波器接入 reactive NMPC 的 follow 策略。配置沿用连续贝叶斯的 `estimator.source_run` 和 `selection_key`，并可用 `changepoint_selection` 指向冻结的盲回放 selection.yaml。其相邻 sources.yaml 必须通过哈希和响应模型匹配检查。默认选型为平均保持时间 30 s，以及目标和两个增益上的 129 × 24 × 24 节点。详见[滤波器设计与观测模型](../online_human_intent_control/intent_change_replay/README.md)。
+
+每个环境维护独立的后验和上一帧实测人速度。首步悬停，转移结束后初始化人速度并发布均匀先验。之后的每次更新使用动作前的球位置和速度、动作后的实测人速度。中位数、目标边缘方差和七个分位数自下次决策起生效。环境改变人的目标时，滤波器持续推断。首帧无似然，两个分支的对数预测密度标记为 NaN。轨迹还记录本步后验跳变概率和分支间方差贡献，单位分别为无量纲和 m²。
+
+运行前激活项目 Isaac 环境并配置 acados 动态库。每次仅启动一个仿真实例。
+
+```bash
+python -m online_human_intent_control.changepoint_weight_ablation --stage validate
+python -m online_human_intent_control.changepoint_weight_ablation --stage all
+# 从已核验的阶段继续，失败重试写入新的 attempt
+python -m online_human_intent_control.changepoint_weight_ablation --stage runs --resume --retry-failed
+python -m online_human_intent_control.changepoint_weight_ablation --stage report
+```
+
+结果保存到 `online_human_intent_control/results/changepoint_weight_ablation_100_20261203_001/`。六条历史轨迹使用留出集中最小的环境编号逐帧验证。weak 切换 raw 的 2 个 smoke 回合需通过独立盲回放。正式组沿用 30/40 s 两项任务、三档人、五个固定系数、time 和 raw，共 4,200 个首回合，seed 2027。raw 沿用 0.3 起点、0.6 方差收缩阈值和 0.75 s 平滑常数。速度权重只作用于将要提交的候选绝对速度。
+
+以完整回合的固定目标全程、切换后 20 s 球 MAE 为主要指标，另列全部有效前缀、切换后 1/3/5 s 误差、权重回落、控制强度以及球和估计的恢复情况。原连续贝叶斯的 42 组轨迹单独读取，在相同任务和权重下对照。报告还比较两个估计器各自的 raw 减 time 之差，并按盲回放留出的 70 个环境编号重算。区间采用 2,000 次独立整回合 bootstrap，结论限定于本 seed。
+
+本轮 4,200 个正式首回合全部跑满，共 882 万个转移通过命令审计。以 weak、middle、strong 为序，切换后 3 s 内确认降权的回合比例从原 raw 的 6%、8%、8% 上升至变点 raw 的 23%、19%、14%。变点 raw 相对相同估计器的 time 将切换后 20 s 球 MAE 分别降低 0.13、0.07、0.15 cm，三档描述性区间均包含零。完整结果见[闭环中文报告](../online_human_intent_control/results/changepoint_weight_ablation_100_20261203_001/comparison/report_zh.md)。

@@ -52,7 +52,9 @@ class RolloutRecorder:
         for key, value in values.items():
             extra = self.profile == "weighted" and (
                 key.startswith(("velocity_weight_", "policy_velocity_weight_"))
-                or key in ("posterior_quantiles", "posterior_covariance", "policy_estimate",
+                or key in ("posterior_quantiles", "posterior_covariance", "posterior_goal_variance",
+                           "posterior_jump_probability", "posterior_between_variance",
+                           "posterior_log_predict_stay", "posterior_log_predict_jump", "policy_estimate",
                            "window_variance", "window_mean", "window_std", "window_count",
                            "acados_nmpc_human_velocity_z_used", "policy_predictor_human_velocity_z_used",
                            "schedule_second_goal"))

@@ -91,7 +91,19 @@ def audit_velocity_archive(directory: Path):
         close(variance[1:][same], empirical[:-1][same], 'window variance lag', 1e-11)
     else:
         variance = a['policy_velocity_weight_goal_variance']
-        covariance=a['posterior_covariance'][:-1,:,0,0]
+        if cfg['experiment']['estimator']['method'] == 'bayes_changepoint':
+            covariance = a['posterior_goal_variance'][:-1]
+            first = np.vstack((np.ones((1, command.shape[1]), dtype=bool), ~same))
+            for name in ('posterior_log_predict_stay', 'posterior_log_predict_jump'):
+                if not (np.isnan(a[name][first]).all() and np.isfinite(a[name][~first]).all()):
+                    raise ValueError(f'Invalid predictive evidence: {name}')
+            q, between = a['posterior_jump_probability'], a['posterior_between_variance']
+            if not (np.isfinite(a['posterior_goal_variance']).all() and ((q >= 0) & (q <= 1)).all()
+                    and ((between >= 0) & (between <= a['posterior_goal_variance'] + 1e-12)).all()):
+                raise ValueError('Invalid changepoint mixture summary')
+            close(a['estimate'], a['posterior_quantiles'][..., 3], 'published median', 1e-12)
+        else:
+            covariance = a['posterior_covariance'][:-1,:,0,0]
         close(variance[1:][same],np.maximum(covariance,0)[same],'posterior variance lag',1e-12)
         close(a['policy_velocity_weight_quantiles'][1:][same],a['posterior_quantiles'][:-1][same],'quantile lag',1e-12)
     if 'acados_nmpc_human_velocity_z_used' in a:

@@ -10,6 +10,8 @@ import sys
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(ROOT.parent) not in sys.path:
     sys.path.insert(0, str(ROOT.parent))
 
@@ -20,7 +22,7 @@ def parse_args(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--validate-only", action="store_true")
     mode.add_argument("--summarize", nargs="+", metavar="RUN_DIRECTORY")
-    parser.add_argument("--estimator", choices=("window_average", "bayes_continuous"))
+    parser.add_argument("--estimator", choices=("window_average", "bayes_continuous", "bayes_changepoint"))
     parser.add_argument("--strategy", choices=("wait_then_hold", "follow"))
     parser.add_argument("--human-group", choices=("weak", "middle", "strong"))
     parser.add_argument("--wait-seconds", type=float)

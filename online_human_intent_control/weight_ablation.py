@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import json
 from itertools import product
 import os
 from pathlib import Path
@@ -39,6 +40,9 @@ def configuration(protocol, row, output, attempt):
     cfg["env_overrides"]["env"].update(num_envs=count, episode_length_s=protocol[task + "_seconds"])
     cfg["runner"].update(target_episodes=count, estimator_workers=1 if smoke else 8)
     cfg["policy_overrides"]["human_motion"]["enabled"] = False
+    if protocol.get("estimator") == "bayes_changepoint":
+        cfg["estimator"].update(method="bayes_changepoint", changepoint_selection=str(
+            Path(protocol["replay"]) / "protocol/selection.yaml"))
     if task == "switch":
         cfg["goal_switch"] = protocol["goal_switch"]
     settings = cfg["velocity_weighting"]
@@ -58,14 +62,37 @@ def identity(protocol, output):
         cfg = configuration(protocol, row, output, "attempt_001")
         policy = cfg["policy"]
         if (policy["human_motion"]["enabled"] or policy["state_predictor"]["delay_step"] != 4
-                or cfg["control"]["strategy"] != "follow" or cfg["experiment"]["estimator"]["method"] != "bayes_continuous"
+                or cfg["control"]["strategy"] != "follow" or cfg["experiment"]["estimator"]["method"] != protocol.get("estimator", "bayes_continuous")
                 or not np.isclose(cfg["step_dt"], 1 / 60)):
             raise ValueError(f"Unexpected controller configuration: {row}")
         cases["/".join((row[0], "__".join(row[1:])))] = list(row)
         inputs.update({x["path"]: x["sha256"] for x in cfg["sources"].values()})
         frozen = cfg["estimator_source"]
         inputs.update({frozen["source_file"]: frozen["sha256"], frozen["source_config_file"]: frozen["source_config_sha256"]})
+    if protocol.get("estimator") == "bayes_changepoint":
+        history = ROOT / protocol["historical"] / "protocol"
+        previous = read_yaml(history / "manifest.yaml")
+        if previous["identity"]["protocol"] != read_yaml(PROTOCOL):
+            raise ValueError("Historical ablation protocol differs")
+        for row in cases.values():
+            key = row[0] + "/" + "__".join(row[1:])
+            attempt = previous["attempts"][key][-1]
+            archived = ROOT / protocol["historical"] / attempt["directory"] / "resolved_config.yaml"
+            old = read_yaml(archived)
+            new = configuration(protocol, row, output, "attempt_001")
+            for field in ("environment", "policy", "control", "hover", "step_dt"):
+                if old[field] != json.loads(json.dumps(new[field])):
+                    raise ValueError(f"Historical {field} differs in {key}")
+            for field in ("seed", "human_group", "goal_switch", "velocity_weighting", "runner"):
+                if old["experiment"].get(field) != new["experiment"].get(field):
+                    raise ValueError(f"Historical experiment.{field} differs in {key}")
+            if attempt["status"] != "complete":
+                raise ValueError(f"Incomplete historical run: {key}")
+        for path in [history / "manifest.yaml", *history.glob("*__cohort.npz"),
+                     Path(frozen["selection_path"]), Path(frozen["replay_sources_path"])]:
+            inputs[str(path)] = file_digest(path)
     sources = source_manifest()
+    sources.pop("online_human_intent_control/changepoint_report.py", None)
     sources.pop("online_human_intent_control/ablation_report.py", None)
     return dict(inputs=inputs, runtime=sources, protocol=protocol, cases=cases)
 
@@ -135,6 +162,14 @@ def run_cell(output, manifest, key, retry):
             raise ValueError(f"Incomplete cohort: {key}")
         cohort = audit_goals(directory, row, protocol)
         cohort_file = output / "protocol" / ("__".join(row[:3]) + "__cohort.npz")
+        if protocol.get("historical"):
+            reference = ROOT / protocol["historical"] / "protocol" / cohort_file.name
+            with np.load(reference, allow_pickle=False) as historical:
+                for name, values in cohort.items():
+                    np.testing.assert_array_equal(values, historical[name], err_msg=f"Historical cohort: {key}")
+            if row[0] == "smoke":
+                from .changepoint_validation import audit_smoke
+                audit["blind_replay"] = audit_smoke(directory, cfg)
         if cohort_file.exists():
             with np.load(cohort_file, allow_pickle=False) as frozen:
                 for name, values in cohort.items():
@@ -152,15 +187,15 @@ def run_cell(output, manifest, key, retry):
     print(f"Audited {key}: {expected} first episodes", flush=True)
 
 
-def main(argv=None):
+def main(argv=None, *, protocol=None, default_output=DEFAULT_OUTPUT):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=("validate", "smoke", "runs", "report", "all"), default="all")
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output", type=Path, default=default_output)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--retry-failed", action="store_true")
     args = parser.parse_args(argv)
     output = args.output.resolve()
-    protocol = read_yaml(PROTOCOL)
+    protocol = read_yaml(PROTOCOL) if protocol is None else protocol
     path = output / "protocol/manifest.yaml"
     if args.stage == "validate":
         print(f"Validated {len(identity(protocol, output)['cases']) - 1} formal cells and one smoke cell.")
@@ -191,6 +226,11 @@ def main(argv=None):
                         shutil.copy2(source, target)
                 manifest = dict(identity=spec, attempts={})
                 checkpoint(manifest, path)
+            if protocol.get("estimator") == "bayes_changepoint":
+                from .changepoint_validation import validate_history
+                validation = output / "protocol/historical_parity.yaml"
+                if not validation.exists():
+                    save_yaml(validate_history(ROOT / protocol["replay"]), validation)
             smoke_key = next(iter(spec["cases"]))
             if args.stage in ("all", "smoke"):
                 run_cell(output, manifest, smoke_key, args.retry_failed)
@@ -201,7 +241,10 @@ def main(argv=None):
                     if key.startswith("runs/"):
                         run_cell(output, manifest, key, args.retry_failed)
         if args.stage in ("report", "all"):
-            from .ablation_report import generate
+            if protocol.get("estimator") == "bayes_changepoint":
+                from .changepoint_report import generate
+            else:
+                from .ablation_report import generate
             generate(output)
 
 

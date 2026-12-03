@@ -38,7 +38,7 @@ def recovery(error_cm, valid, boundary, dwell, dt):
     return result
 
 
-def read_cell(directory, labels):
+def read_cell(directory, labels, *, change_response=False):
     cfg = read_yaml(directory / "resolved_config.yaml")
     dt = cfg["step_dt"]
     horizon = round(cfg["environment"]["env"]["episode_length_s"] / dt)
@@ -74,6 +74,11 @@ def read_cell(directory, labels):
             "acceleration_limited_fraction": (data["velocity_weight_acceleration_limited"], applied),
             "velocity_limited_fraction": (data["velocity_weight_velocity_limited"], applied),
         }
+        if change_response:
+            fields["width90_cm"] = (100 * (quantiles[..., 5] - quantiles[..., 1]), active)
+            if "posterior_jump_probability" in data.files:
+                fields["jump_probability"] = (data["posterior_jump_probability"], valid)
+                fields["between_variance_cm2"] = (10000 * data["posterior_between_variance"], valid)
         for name, key in (("submitted", "step_command_z"), ("executed", "step_executed_command_z"),
                           ("increment", "actions")):
             values = data[key].reshape(valid.shape).astype(float)
@@ -99,7 +104,10 @@ def read_cell(directory, labels):
             for name, values in (("ball", ball), ("intent", intent)):
                 episodes[name + "_recovery_s"] = recovery(values, valid, boundary, round(1 / dt), dt)
         windows = []
-        for name, (start, stop) in WINDOWS[labels["task"]].items():
+        intervals = dict(WINDOWS[labels["task"]])
+        if switched and change_response:
+            intervals["post3"] = (20, 23)
+        for name, (start, stop) in intervals.items():
             interval = (ticks > round(start / dt)) & (ticks <= round(stop / dt))
             samples = (valid & interval).sum(0)
             frame = episodes[KEYS + ["env_id", "full"]].copy()
@@ -360,7 +368,7 @@ def write_report(out, summaries, diag, diffs):
     (out / "report_zh.md").write_text("\n".join(lines)+"\n", encoding="utf-8")
 
 
-def generate(output: Path):
+def generate(output: Path, *, extended_report=None):
     manifest = read_yaml(output / "protocol/manifest.yaml")
     for section in ("inputs", "runtime"):
         for name, expected in manifest["identity"][section].items():
@@ -384,7 +392,7 @@ def generate(output: Path):
             raise ValueError(f"Frozen and executed configuration differ: {directory}")
         if row[0] == "smoke":
             continue
-        e, w, c = read_cell(directory, dict(zip(KEYS, row[1:])))
+        e, w, c = read_cell(directory, dict(zip(KEYS, row[1:])), change_response=extended_report is not None)
         frames.append(e)
         windows.append(w)
         curves.append(c)
@@ -400,7 +408,10 @@ def generate(output: Path):
                         ("sources", pd.DataFrame(sources))]:
         table.to_csv(out / (name + ".csv"), index=False)
     figures(out, curves, summaries, diagnostics)
-    write_report(out, summaries, diagnostics, diffs)
+    if extended_report is None:
+        write_report(out, summaries, diagnostics, diffs)
+    else:
+        extended_report(output, manifest, episodes, windows, curves, summaries, diagnostics, diffs)
     shutil.copy2(__file__, out / "ablation_report.py")
     save_yaml(dict(status="complete", formal_groups=len(sources), formal_first_episodes=len(episodes),
                    complete_episodes=int(episodes.full.sum()), early=int(episodes.early.sum()),

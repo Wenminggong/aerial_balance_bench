@@ -82,7 +82,7 @@ def test_follow_first_frame_partial_reset_and_no_activation_without_action():
     assert zero_wait.reference(np.array([.2]))[0][0] == .25
 
 
-@pytest.mark.parametrize("method", ["window_average", "bayes_continuous"])
+@pytest.mark.parametrize("method", ["window_average", "bayes_continuous", "bayes_changepoint"])
 @pytest.mark.parametrize("strategy", ["follow", "wait_then_hold"])
 def test_hidden_goals_and_preview_cannot_change_actions(controller, method, strategy):
     first, second = make_online(method, strategy), make_online(method, strategy)

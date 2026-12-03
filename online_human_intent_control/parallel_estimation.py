@@ -7,12 +7,12 @@ import traceback
 
 import numpy as np
 
+from .online_estimator import create
+
 try:
-    from ..refine_offline_human_intent_estimation.registry import create
     from ..refine_offline_human_intent_estimation.data import ObservableStep
     from ..refine_offline_human_intent_estimation.methods.estimators import Estimate
 except ImportError:
-    from refine_offline_human_intent_estimation.registry import create
     from refine_offline_human_intent_estimation.data import ObservableStep
     from refine_offline_human_intent_estimation.methods.estimators import Estimate
 

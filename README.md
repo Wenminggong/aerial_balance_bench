@@ -985,3 +985,9 @@ This project is released under the Apache License 2.0. See [LICENSE](LICENSE) fo
 
 The [reactive velocity-weight ablation with a hidden goal switch](docs/online_human_intent_control.md#reactive-nmpc-动作权重消融与隐藏目标切换) compares five fixed weights, a time ramp and posterior-variance scheduling. Each cell uses 100 first episodes. Run `python -m online_human_intent_control.weight_ablation --stage validate` to check the 30 s and 40 s protocols.
 The [completed 4,200-episode ablation](online_human_intent_control/results/reactive_weight_ablation_100_20261202_001/comparison/report_zh.md) includes phase-specific recovery rates, weight trajectories, and episode-bootstrap intervals.
+
+The [blind intent-change replay](online_human_intent_control/intent_change_replay/README.md) compares the original, sliding-window and changepoint Bayesian goal estimators on the same 600 recorded episodes.
+The [held-out replay report](online_human_intent_control/results/intent_change_replay_20261203_001/comparison/report_zh.md) includes fixed-goal error, switch recovery, weight-drop latency and paired episode intervals.
+
+The [closed-loop changepoint Bayesian weight ablation](docs/online_human_intent_control.md#变点贝叶斯闭环权重消融) evaluates fixed, time-ramped and posterior-variance velocity weights in reactive NMPC. Validate the 42-cell protocol with `python -m online_human_intent_control.changepoint_weight_ablation --stage validate`.
+The [completed closed-loop report](online_human_intent_control/results/changepoint_weight_ablation_100_20261203_001/comparison/report_zh.md) compares 4,200 new first episodes with the archived continuous Bayesian runs.
