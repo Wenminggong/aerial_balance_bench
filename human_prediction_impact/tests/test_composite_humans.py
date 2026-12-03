@@ -47,7 +47,9 @@ def test_composite_protocol(mode, design, count, pre, tmp_path):
     schedule = tasks(cfg)
     assert len(schedule) == len({t["id"] for t in schedule}) == count
     assert len(preflight_tasks(cfg)) == pre
-    assert study_methods(cfg) == ("reactive", "measured_velocity", "augment_random_jerk")
+    predictor = "ou_recenter" if mode == "random-walk" else "cooperative_feedback_history"
+    assert study_methods(cfg) == ("reactive", "measured_velocity", predictor)
+    assert {t["method"] for t in preflight_tasks(cfg)} == set(study_methods(cfg))
     assert not ({"period_s_range", "human_max_acc"} & cfg.keys())
     if design == DEFAULT_CONFIG:
         assert sum(t["coarse"] for t in schedule) == 21
@@ -59,7 +61,9 @@ def test_composite_protocol(mode, design, count, pre, tmp_path):
     with pytest.raises(ValueError, match="oracle_sine"):
         generate_configs(cfg, {**schedule[0], "method": "oracle_sine"}, tmp_path, tmp_path)
     plant, run = generate_configs(cfg, schedule[-1], tmp_path, tmp_path)
-    sine, sine_run = generate_configs(load_protocol(design), schedule[-1], tmp_path, tmp_path)
+    sine, sine_run = generate_configs(load_protocol(design), {**schedule[-1], "method": "augment_random_jerk"}, tmp_path, tmp_path)
+    assert run["policy_overrides"]["human_motion"]["method"] == predictor
+    sine_run["policy_overrides"]["human_motion"]["method"] = predictor
     assert run["policy_overrides"] == sine_run["policy_overrides"]
     for key in plant.keys() - {"robustness"}:
         assert plant[key] == sine[key]
@@ -71,6 +75,31 @@ def test_composite_protocol(mode, design, count, pre, tmp_path):
     theta, clip = ([0.1, 0.3], 0.1) if mode == "random-walk" else ([0.5, 1.0], 0.03)
     assert params["external_disturbance_ou_theta_range"] == theta
     assert params["external_disturbance_ou_clip"] == clip
+
+
+@pytest.mark.parametrize("mode", ["cooperative", "random-walk"])
+@pytest.mark.parametrize("design", [DEFAULT_CONFIG, GRID_CONFIG])
+def test_calibrated_arj_only_changes_selected_policy(mode, design, tmp_path):
+    from baselines.acados_nmpc_policy import AcadosNMPCPolicyCfg
+
+    original = load_protocol(design, human_behavior=mode)
+    calibrated = load_protocol(design, human_behavior=mode, calibrated_arj=True)
+    path = tmp_path / "protocol.yaml"
+    path.write_text(yaml.safe_dump(calibrated))
+    assert load_protocol(path) == calibrated
+    original.pop("prediction_method")  # previously resolved ARJ schedule
+    for task in tasks(original)[:3]:
+        plant, run = generate_configs(calibrated, task, tmp_path, tmp_path)
+        old_plant, old_run = generate_configs(original, task, tmp_path, tmp_path)
+        assert plant == old_plant
+        policy = run["policy_overrides"]
+        if task["method"] == "augment_random_jerk":
+            parsed = AcadosNMPCPolicyCfg.from_dict(policy)
+            assert parsed.human_motion.arj.lambda_j == calibrated["arj_parameters"]["lambda_j"]
+            assert policy["human_motion"].pop("arj") == calibrated["arj_parameters"]
+        assert policy == old_run["policy_overrides"]
+    with pytest.raises(ValueError, match="requires random-walk or cooperative"):
+        load_protocol(design, human_behavior="sine", calibrated_arj=True)
 
 
 class CompositePlant(FakePlant):
@@ -179,7 +208,7 @@ def test_paired_rollouts_and_reports(mode, tmp_path):
         assert mode in report and "P95" in report and "Oracle" not in report
         with (tmp_path / "tables/paired_differences.csv").open() as f:
             pairs = {(r["candidate"], r["baseline"]) for r in csv.DictReader(f)}
-        assert len(pairs) == 3 and ("augment_random_jerk", "reactive") in pairs
+        assert len(pairs) == 3 and (study_methods(cfg)[2], "reactive") in pairs
 
     with h5py.File(paths[-1] / "rollout.h5", "r+") as f:
         f[f"data/{OU_FIELD}"][1, 0] += 0.125  # exactly on the earlier terminal boundary
@@ -212,7 +241,7 @@ def test_grid_interaction_excludes_ci_after_ou_mismatch(tmp_path):
         for tau in [100, 500]:
             cell = Condition(d, tau)
             groups[cell.key] = {}
-            for method in ("measured_velocity", "augment_random_jerk"):
+            for method in study_methods(cfg)[1:3]:
                 path = tmp_path / cell.key / method
                 path.mkdir(parents=True)
                 groups[cell.key][method] = {

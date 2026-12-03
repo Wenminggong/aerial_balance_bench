@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..protocol import METHODS, Condition, conditions, study_methods
+from ..protocol import Condition, conditions, study_methods
 from ..storage import verify_pairing
 from .analyze import bootstrap_mean
 from .report import csv_rows, human_motion_section
@@ -16,31 +16,34 @@ METRICS = {
     "target_zone_fraction": ("Time within ±1 cm (%)", "目标 ±1 cm 时间（%）", 100.),
     "survival": ("Completed 20 s (%)", "20 s 完成率（%）", 100.),
 }
-LABELS = ("Reactive", "Measured", "ARJ", "Oracle")
+LABELS = {"reactive": "Reactive", "measured_velocity": "Measured", "augment_random_jerk": "ARJ",
+          "oracle_sine": "Oracle", "ou_recenter": "OU + recentering",
+          "cooperative_feedback_history": "Feedback + history"}
 
 
 def interaction_contrasts(study: Path, cfg: dict, rows: list, groups: dict) -> list[dict]:
-    """Difference in ARJ gains across the four corners, with a verified paired CI."""
+    """Difference in predictor gains across the four corners, with a verified paired CI."""
     d0, d1 = min(cfg["delay_steps"]), max(cfg["delay_steps"])
     t0, t1 = min(cfg["tau_ms"]), max(cfg["tau_ms"])
     corners = [Condition(d, tau, cfg["horizons"][0]) for d, tau in ((d1,t1),(d1,t0),(d0,t1),(d0,t0))]
     paths = {(r["condition"], r["method"]): study / r["path"] for r in rows}
     reason = ""
-    ready = all((c.key, m) in paths for c in corners for m in METHODS[1:3])
+    baseline, candidate = study_methods(cfg)[1:3]
+    ready = all((c.key, m) in paths for c in corners for m in (baseline, candidate))
     if ready:
         # Within-cell identity has already been checked before either result was
         # committed. Cross-cell pairing must compare jitter, not nominal values.
         first = corners[0]
         for c in corners[1:]:
             try:
-                verify_pairing(paths[first.key, METHODS[1]], paths[c.key, METHODS[1]],
+                verify_pairing(paths[first.key, baseline], paths[c.key, baseline],
                                cfg.get("human_behavior", "sine"), centers=(first, c))
             except ValueError as exc:
                 reason = f"{c.key}: {exc}"
                 break
     output = []
     for metric, sign, unit in (("failure_penalized_rmse", -1, "cm"), ("target_zone_fraction", 1, "pp")):
-        row = dict(metric=metric, unit=unit, candidate=METHODS[2], baseline=METHODS[1],
+        row = dict(metric=metric, unit=unit, candidate=candidate, baseline=baseline,
                    low_delay=d0, high_delay=d1, low_tau_ms=t0, high_tau_ms=t1,
                    estimate=None, ci_low=None, ci_high=None, paired_episodes=0,
                    status="pending", pairing_mismatch=reason)
@@ -48,7 +51,7 @@ def interaction_contrasts(study: Path, cfg: dict, rows: list, groups: dict) -> l
             gains = []
             for c in corners:
                 data = groups[c.key]
-                gains.append(sign * METRICS[metric][2] * (data[METHODS[2]][metric] - data[METHODS[1]][metric]))
+                gains.append(sign * METRICS[metric][2] * (data[candidate][metric] - data[baseline][metric]))
             hi_hi, hi_lo, lo_hi, lo_lo = gains
             row.update(estimate=float(hi_hi.mean()-hi_lo.mean()-lo_hi.mean()+lo_lo.mean()), status="unpaired")
             if not reason:
@@ -92,7 +95,7 @@ def render_grid_report(study: Path, manifest: dict, cfg: dict, rows: list, group
     cells = conditions(cfg)
     lookup = {(r["condition"], r["method"]): r for r in rows}
     methods = study_methods(cfg)
-    labels = LABELS[:len(methods)]
+    labels = [LABELS[m] for m in methods]
     mode = cfg.get("human_behavior", "sine")
     text = ["# 延时与无人机响应时间的复合影响", "",
             f"已验证 {len(rows)}/{len(manifest['tasks'])} 次正式评估。预检模式为 "
@@ -130,22 +133,26 @@ def render_grid_report(study: Path, manifest: dict, cfg: dict, rows: list, group
                 _heatmaps(study / "figures" / name, matrices, titles, cfg,
                           f"Improvement ({unit})" if is_gain else label, gains=is_gain)
                 text.extend(["", f"![{heading} {suffix}](figures/{name})"])
+    show_arj = "augment_random_jerk" in methods
     text.extend(["", "## 已完成任务的维持精度和运行诊断", "",
                  "维持误差统计存活 episode 的 5–20 s。fallback 以各 episode 的有效控制步占比取平均。"
                  "最后两列是名义延时末端的球位置和梁角预测 RMSE。", "",
-                 "|D（步）|τ（ms）|方法|维持 RMSE（cm）|solver fallback（%）|ARJ fallback（%）|球位置（cm）|梁角（rad）|",
-                 "|---:|---:|---|---:|---:|---:|---:|---:|"])
+                 "|D（步）|τ（ms）|方法|维持 RMSE（cm）|solver fallback（%）|"
+                 + ("ARJ fallback（%）|" if show_arj else "") + "球位置（cm）|梁角（rad）|",
+                 "|---:|---:|---|---:|---:|" + ("---:|" if show_arj else "") + "---:|---:|"])
     endpoints = {(r["condition"], r["method"], r["kind"]): r["rmse"] for r in forecast_rows
                  if r["kind"] in ("delay_state_pb", "delay_state_theta")}
     for r in rows:
         key = (r["condition"], r["method"])
-        fields = [(r.get("maintenance_rmse"), 100), (r.get("solver_fallback"), 100),
-                  (r.get("arj_fallback"), 100), (endpoints.get((*key, "delay_state_pb")), 100),
-                  (endpoints.get((*key, "delay_state_theta")), 1)]
+        fields = [(r.get("maintenance_rmse"), 100), (r.get("solver_fallback"), 100)]
+        if show_arj:
+            fields.append((r.get("arj_fallback"), 100))
+        fields.extend([(endpoints.get((*key, "delay_state_pb")), 100),
+                       (endpoints.get((*key, "delay_state_theta")), 1)])
         formatted = ["—" if val is None else f"{val*scale:.4f}" for val, scale in fields]
         text.append(f"|{r['delay']}|{r['tau_ms']}|{r['method']}|" + "|".join(formatted) + "|")
     text.extend(["", "## 预测收益的交互作用", "",
-                 "以 ARJ 相对 Measured 的收益 G 计算 [G(30,500)−G(30,100)]−[G(10,500)−G(10,100)]。"
+                 f"以 {labels[2]} 相对 Measured 的收益 G 计算 [G(30,500)−G(30,100)]−[G(10,500)−G(10,100)]。"
                  f"配对区间按共同环境编号做 {cfg['bootstrap_samples']} 次 bootstrap（逐点 95%）。", ""])
     for r in contrasts:
         if r["status"] == "pending":

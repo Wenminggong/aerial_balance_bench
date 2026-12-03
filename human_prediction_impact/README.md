@@ -15,12 +15,28 @@ bash human_prediction_impact/run_delay_tau_grid.sh --human-behavior random-walk
 bash human_prediction_impact/run_delay_tau_grid.sh --human-behavior cooperative
 ```
 
+如需单独复现标准六维 ARJ 对照，可在上述任一命令末尾添加
+`--calibrated-arj`。例如：
+
+```bash
+bash human_prediction_impact/run_all.sh --human-behavior random-walk --calibrated-arj
+```
+
+启用后会创建独立 study，完整参数进入实验协议。续跑使用该 study 的 `--resume`
+路径即可。比较预测精度时，尤其要区分 random-walk 在短、中、长提前量的差异。
+参见[参数与留出验证](../docs/composite_arj_calibration.md)。
+
 | 行为 | 方法 | 单因素正式评估 / 预检 | 网格正式评估 / 预检 |
 |---|---|---:|---:|
 | sine（默认） | Reactive、Measured、ARJ、Oracle | 64 / 7 | 36 / 4 |
-| cooperative 或 random-walk（每种） | Reactive、Measured、ARJ | 48 / 6 | 27 / 3 |
+| random-walk | Reactive、Measured、OU 漂移与手部位置回中（`ou_recenter`） | 48 / 6 | 27 / 3 |
+| cooperative | Reactive、Measured、结合球、梁状态和短历史的多步反馈回归（`cooperative_feedback_history`） | 48 / 6 | 27 / 3 |
 
-两种新行为共 45,000 个首个 episode。每次正式评估使用 300 个环境，最长 20 s。单因素按 21 次粗扫描、27 次补充扫描执行；网格逐格执行三种方法。每个新行为的单因素预检覆盖公共条件的三种方法及 ARJ 的长延时、大 τ、短 horizon，网格预检覆盖最重组合的三种方法。加 `--dry-run` 可先核对任务清单，`--skip-preflight` 跳过本次仿真预检。结果分别位于 `results/<行为>_300_<指纹>/` 和 `results/<行为>_delay_tau_grid_300_<指纹>/`，每个 study 独立核算磁盘预算。
+两种新行为共 45,000 个首个 episode。每次正式评估使用 300 个环境，最长 20 s。单因素按 21 次粗扫描、27 次补充扫描执行，网格逐格执行三种方法。每个行为的单因素预检覆盖公共条件的三种方法，以及对应预测器的长延时、大 τ、短 horizon。网格预检覆盖最重组合的三种方法。加 `--dry-run` 可先核对任务清单，`--skip-preflight` 跳过本次仿真预检。结果分别位于 `results/<行为>_300_<指纹>/` 和 `results/<行为>_delay_tau_grid_300_<指纹>/`，每个 study 独立核算磁盘预算。
+
+两种专用预测器直接使用离线验证选出的冻结参数，在每个动作前读取实测手速。手部相对位移由本 episode 的手速梯形积分得到。OU 预测器估计潜在漂移，再逐步施加均值回归与位置回中。协作回归读取球位置误差、球速、梁角和角速度、无人机实测速度及最近 18 步历史，各预测节点之间做线性插值。两者使用完整预览，第 0 步等于当前实测手速。60 Hz 下支持最大 `D + N = 60` 步，延时补偿使用前 D 步，NMPC 从第 D 步使用到终端。局部 reset 清除对应环境的历史。[冻结模型](../baselines/configs/frozen_human_velocity.yaml)
+
+新建非正弦 study 的协议会写入 `prediction_method`。显式续跑历史 study 时沿用其已保存的方法清单。需要评估新模型时，直接使用上面的行为命令创建新 study。每个新预测器的 HDF5 保存模型参数、时间偏移和 `data/frozen_preview_state`。OU 记录相对位移与漂移，协作回归记录本次 horizon 所需节点的手速增量，可重建当时发给控制器的全部预览。
 
 ```bash
 # STUDY_DIR 指向前一次输出的同一设计的目录。续跑自动识别保存的人行为。
@@ -35,7 +51,21 @@ bash human_prediction_impact/run_delay_tau_grid.sh --resume "$STUDY_DIR" --skip-
 
 评估用独立 Torch 随机数流在每个控制步按固定环境顺序生成整批标准正态输入。版本 1 的种子为 `study_seed ^ 0x485049`；其他环境的提前 reset 和 policy 的随机抽样独立于此序列。HDF5 metadata 保存种子和版本，`initial/` 保存实际采样的人参数，`data/human_ou_drift_vel_z` 保存每步 OU 状态。配对时逐环境核对初值、参数及共同有效时段（含终止步）的 OU 状态。cooperative 人的协作反馈会随控制器产生的球、梁轨迹变化。预测配对取各方法自身闭环轨迹上未来的实测手速。
 
-报告提供 Measured−Reactive、ARJ−Measured、ARJ−Reactive 三组格内差异。实测手速绝对值的 P95、最大值及各条件的末端预览误差见 `report.md`，全部提前量的手速 MAE/RMSE 和有效样本数见 `tables/forecast_errors.csv`。网格另报告 ARJ 相对 Measured 的四角交互量。
+非正弦报告提供 Measured−Reactive、预测器−Measured、预测器−Reactive 三组格内差异。实测手速绝对值的 P95、最大值及各条件的末端预览误差见 `report.md`，全部提前量的手速 MAE/RMSE 和有效样本数见 `tables/forecast_errors.csv`。网格另报告当前行为预测器相对 Measured 的四角交互量。
+
+## 行为专用手速预测器的离线验证
+
+从仓库根目录使用项目 Python 回放已有的 60 Hz 轨迹：
+
+```bash
+python -m scripts.composite_prediction all
+```
+
+入口也支持顺序执行 `fit`、`freeze`、`score`。random-walk 比较手速均值回归和带手部位置回中的 OU 预测；cooperative 在相同的多步岭回归下比较 PD、梁状态和短历史特征。输入为动作前 11 维观测与实测手速，输出为未来实测手速的预测值。每个模型的零步预测等于当前手速。离线接口 `VelocityPredictor(spec, num_envs)` 支持 `reset(env_ids)`、`update(observations, velocity)` 和 `preview(lead_steps)`；提前量为 0–60 的整数控制步。冻结文件的 `modes[行为].selected` 指向对应 `candidates` 中可直接加载的参数。
+
+拟合与开发按完整 episode 分组。主测试使用专门留给这次模型的已有轨迹，另外逐个来源检查跨控制器或工况的表现。产物在 `results/composite_predictor_offline/<指纹>/`。其中 `manifest.json` 保存数据、代码指纹和组内编号，`fit.json` 保存选型依据，`frozen.json` 保存冻结模型。`report.md` 给出验收结论和 0.30、0.80 s 的配对比较；完整 0–60 步指标、位移分层、逐 episode 误差与曲线图在同一目录。再次执行会校验并复用已完成的结果。[离线预测器和回放入口](../scripts/composite_prediction)
+
+本次主测试中，带回中的 OU 模型和带短历史的协作反馈模型对五个提前量的 RMSE 综合改善率分别为 **15.82%** 和 **56.66%**，相对基线为实测速度常值外推。[本次报告](results/composite_predictor_offline/0f255a9fd5b22a11/report.md)
 
 ## 延时 × 响应时间网格
 

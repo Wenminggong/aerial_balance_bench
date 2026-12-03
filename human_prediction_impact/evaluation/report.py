@@ -78,13 +78,14 @@ def generate_report(study: Path, manifest: dict, cfg: dict) -> None:
         for field, metrics in (forecasts["delay_state"] or {}).items():
             forecast_rows.append({"condition": row["condition"], "method": task["method"], "kind": "delay_state_"+field,
                                   "lead_steps": forecasts["delay_endpoint"], **metrics})
-    pairs = [("measured_velocity", "reactive"), ("augment_random_jerk", "measured_velocity")]
+    predictor = study_methods(cfg)[2]
+    pairs = [("measured_velocity", "reactive"), (predictor, "measured_velocity")]
     if mode == "sine":
         pairs.append(("oracle_sine", "measured_velocity"))
         if cfg.get("design") == GRID_DESIGN:
             pairs.append(("oracle_sine", "augment_random_jerk"))
     else:
-        pairs.append(("augment_random_jerk", "reactive"))
+        pairs.append((predictor, "reactive"))
     for condition, methods in groups.items():
         for candidate, baseline in pairs:
             if candidate not in methods or baseline not in methods:
@@ -158,18 +159,23 @@ def generate_report(study: Path, manifest: dict, cfg: dict) -> None:
              "原始数据在各runs目录的rollout.h5，60Hz、原始精度、gzip无损压缩。",
              preflight_note,
              "按方法从已保存的输入重建预览，验证容差 rtol=atol=1e-6。",
-             "协方差与创新保存统计量；全部异常索引保留，完整异常快照每episode最多10次。",
+             ("各动作边界保存可重建完整预览的状态，冻结模型参数随 rollout.h5 保存。"
+              if "prediction_method" in cfg else
+              "协方差与创新保存统计量；全部异常索引保留，完整异常快照每episode最多10次。"),
              "配置及代码见protocol_resolved.yaml、provenance和各run的resolved_run.yaml。",
              "", f"调度状态：{manifest.get('status', 'running')}。{manifest.get('message', '')}"]
     if rows:
         text += ["", "![延时扫描](figures/delay.svg)", "![响应扫描](figures/response.svg)", "![Horizon扫描](figures/horizon.svg)"]
     if mode != "sine":
+        show_arj = predictor == "augment_random_jerk"
         text += ["", "## 目标维持和运行诊断", "",
-                 "|条件|方法|目标区时间（%）|维持 RMSE（m）|solver fallback（%）|ARJ fallback（%）|",
-                 "|---|---|---:|---:|---:|---:|"]
+                 "|条件|方法|目标区时间（%）|维持 RMSE（m）|solver fallback（%）|" + ("ARJ fallback（%）|" if show_arj else ""),
+                 "|---|---|---:|---:|---:|" + ("---:|" if show_arj else "")]
         for row in rows:
             fields = [(row["target_zone_fraction"], 100), (row["maintenance_rmse"], 1),
-                      (row["solver_fallback"], 100), (row.get("arj_fallback"), 100)]
+                      (row["solver_fallback"], 100)]
+            if show_arj:
+                fields.append((row.get("arj_fallback"), 100))
             values = [f"{v*scale:.4f}" if v is not None else "—" for v, scale in fields]
             text.append(f"|{row['condition']}|{row['method']}|" + "|".join(values) + "|")
     text += human_motion_section(cfg, rows, forecast_rows)

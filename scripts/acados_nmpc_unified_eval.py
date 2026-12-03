@@ -430,10 +430,14 @@ def _timing_summary(values: np.ndarray, deadline_s: float) -> dict[str, float]:
 
 
 def _validate_human_preview_environment(policy_cfg: Any, env_cfg: Any) -> None:
-    if (policy_cfg.human_motion.enabled
-            and getattr(policy_cfg.human_motion, "method", "measured_velocity") == "oracle_sine"
-            and str(env_cfg.robustness.human_behavior_type).strip().lower() != "sine"):
-        raise ValueError("human_motion.method=oracle_sine requires robustness.human_behavior_type=sine.")
+    if not policy_cfg.human_motion.enabled:
+        return
+    method = getattr(policy_cfg.human_motion, "method", "measured_velocity")
+    required = {"oracle_sine": "sine", "ou_recenter": "random-walk", "cooperative_feedback_history": "cooperative"}.get(method)
+    if required is not None:
+        mode = str(env_cfg.robustness.human_behavior_type).strip().lower()
+        if ("random-walk" if mode == "random" else mode) != required:
+            raise ValueError(f"human_motion.method={method} requires robustness.human_behavior_type={required}.")
 
 
 def _policy_extras(infos: dict[str, Any], base_env: Any, human_motion_enabled: bool,

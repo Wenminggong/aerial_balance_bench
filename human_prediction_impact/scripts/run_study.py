@@ -73,6 +73,37 @@ SINE_PROFILE_MIGRATION = {
         "8c829ad8bb770cfb91e9872c47df094f3f79fe8bca3229e3cbcd16d8975a83b2",
 }
 
+# With the ARJ opt-in absent, all generated plant/run configs were compared
+# with their predecessors (279 formal and preflight tasks across six schedules).
+OPTIONAL_ARJ_MIGRATION = {
+    "444feac4f602f7758d988f48154991f68aaf97d8f2f5bb02cbfdfe4b18df3821":
+        "98fccb4748142c27723df34ea338f4a5cad48872fb0913714aa5c2d7f79a55dd",
+    "8c829ad8bb770cfb91e9872c47df094f3f79fe8bca3229e3cbcd16d8975a83b2":
+        "fb164d5061e118d0838a9500f6cb449413164b559e6042931a7741d5e8faa4e5",
+    "8008cb516b616b3da1ad3dec31f2c3bea5c12232643b44f15419507400bd2259":
+        "48f35b019fd78f6603d7472e71f66a2d5c75ec54340325e6cf737130c49bf7d2",
+    "0c2eb196108ce75f8585e9c7f42a0882f7bd07db067eb8ee480f2c0c3d7341ae":
+        "f0cdbe8e788ab529f72c00f6bfda0ac1c70da9668e4420082c8ce0d774bf5569",
+}
+
+# Previously resolved protocols keep their recorded three/four-method schedules.
+# Compared all 447 generated preflight/formal plant and policy configs before
+# admitting these exact source inventories (including calibrated ARJ studies).
+FROZEN_PREDICTOR_MIGRATION = {
+    "98fccb4748142c27723df34ea338f4a5cad48872fb0913714aa5c2d7f79a55dd":
+        "cff704e0f7bbcfb6a63ddba5a7709c41896edfc2e182a6a2159f39f82eebe5a2",
+    "fb164d5061e118d0838a9500f6cb449413164b559e6042931a7741d5e8faa4e5":
+        "9d053e0a7c7c053c433e8105dffa983c211b8528fa1232380d269f5af7e1c591",
+    "48f35b019fd78f6603d7472e71f66a2d5c75ec54340325e6cf737130c49bf7d2":
+        "9a4c9c38dba81beb721716e1f129551495473e612469d170d9129762bf8ce663",
+    "f0cdbe8e788ab529f72c00f6bfda0ac1c70da9668e4420082c8ce0d774bf5569":
+        "316290f853c7ef268316b40ff9c93d8296cb58fb9b491ece01f21a19b9f32c71",
+    "e6aa2bef29ae8279dc05e05acb457d86703c6f255c8d36407da56c78b17ca1e2":
+        "a8ffaa6116b70a7aaec2136b949866cb3c4a03bded1bef103602d31e00312a64",
+    "16b9d790892c33e90efddb156e111b7f4db57c6244c1db9399a3568f5650f90b":
+        "6b10ff4a8012ef96fa31cd5a272da95a10d8ad3364aaf9570eed03bc59c28d80",
+}
+
 
 def scientific_inventory(hashes: dict) -> str:
     sources = {k: v for k, v in hashes.items() if k not in RESUME_LAUNCHER_FILES}
@@ -142,9 +173,16 @@ def read_study(study: Path, cfg: dict, hashes: dict, identity: str | None = None
                          if (previous.get(name), hashes.get(name)) == pair}
     incompatible -= {name for name in incompatible & PROGRESS_INSTRUMENTED_FILES
                      if progress_only_change(study, name, previous.get(name))}
-    audited_sine = (cfg.get("human_behavior", "sine") == "sine"
-                    and SINE_PROFILE_MIGRATION.get(scientific_inventory(previous)) == scientific_inventory(hashes))
-    if incompatible and not audited_sine:
+    original = scientific_inventory(previous)
+    current = scientific_inventory(hashes)
+    reviewed = original
+    if reviewed != current and cfg.get("human_behavior", "sine") == "sine":
+        reviewed = SINE_PROFILE_MIGRATION.get(reviewed, reviewed)
+    if reviewed != current and "arj_parameters" not in cfg:
+        reviewed = OPTIONAL_ARJ_MIGRATION.get(reviewed, reviewed)
+    if reviewed != current and "prediction_method" not in cfg:
+        reviewed = FROZEN_PREDICTOR_MIGRATION.get(reviewed, reviewed)
+    if incompatible and reviewed != current:
         raise ValueError("Experiment source changed; cannot resume this study. Use a new study. Files: "
                          + ", ".join(sorted(incompatible)))
     return manifest, changes
@@ -447,6 +485,8 @@ def main(argv=None) -> int:
     parser.add_argument("--design", choices=("single_factor", GRID_DESIGN), default="single_factor")
     parser.add_argument("--human-behavior", choices=HUMAN_BEHAVIORS,
                         help="Human model (default sine; on resume, use the saved model)")
+    parser.add_argument("--calibrated-arj", action="store_true",
+                        help="Use the 60 Hz ARJ calibration for this composite human in a separate study")
     parser.add_argument("--config", type=Path, help="Protocol YAML (on resume, defaults to the saved protocol)")
     parser.add_argument("--resume", type=Path,
                         help="Continue an existing study directory after protocol, source, and artifact checks")
@@ -467,7 +507,8 @@ def main(argv=None) -> int:
         raise ValueError(f"Cannot resume study: missing {study / 'manifest.yaml'}")
     default_config = GRID_CONFIG if args.design == GRID_DESIGN else DEFAULT_CONFIG
     config_path = args.config or (study / "protocol_resolved.yaml" if study else default_config)
-    cfg = load_protocol(config_path, human_behavior=None if study else args.human_behavior)
+    cfg = load_protocol(config_path, human_behavior=None if study else args.human_behavior,
+                        calibrated_arj=args.calibrated_arj)
     mode = cfg.get("human_behavior", "sine")
     if args.human_behavior and args.human_behavior != mode:
         raise ValueError(f"Human behavior mismatch: saved {mode}, requested {args.human_behavior}")
@@ -492,6 +533,8 @@ def main(argv=None) -> int:
     print("Preflight: " + ("skipped by request (--skip-preflight)." if args.skip_preflight
                             else f"{len(manifest['preflight'])} small runs."))
     print(f"Human behavior: {mode}; methods: {', '.join(study_methods(cfg))}")
+    if "arj_parameters" in cfg:
+        print(f"ARJ parameters: calibrated for {mode} at 60 Hz")
     if mode != "sine":
         print("OU inputs paired by control step and environment; time and storage calibrated from completed runs.")
         if args.design != GRID_DESIGN:

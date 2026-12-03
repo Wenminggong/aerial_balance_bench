@@ -25,7 +25,8 @@ For the 36 evaluations of the delay × response grid at NMPC horizon 30, use
 `--skip-preflight`, and `--resume` options are available.
 
 Both entries accept `--human-behavior cooperative` or `--human-behavior random-walk`
-to compare Reactive, Measured and ARJ in separate studies (48 single-factor or 27 grid evaluations per behavior).
+to compare Reactive, Measured and a behavior-specific predictor in separate studies (48 single-factor or 27 grid evaluations per behavior).
+Random-walk uses OU drift with hand recentering. Cooperative uses multistep feedback regression on ball and beam state and recent motion.
 The default is the four-method sine study. See the [behavior profiles and commands](human_prediction_impact/README.md#选择人行为).
 
 - [Overview](#overview)
@@ -483,12 +484,12 @@ measured human endpoint velocity between the delay predictor and every NMPC
 stage. It defaults to `false` (reactive baseline); see the
 [human velocity model and paired evaluation commands](docs/acados_unified_nmpc.md#15-实测人速度的常值预测控制).
 
-With human motion enabled, `human_motion.method` additionally supports
-`augment_random_jerk` (a causal six-state UKF) and `oracle_sine` (privileged sine
-**command** preview). The default remains `measured_velocity`. Both new methods
-share one control-step velocity sequence across delay compensation and NMPC,
-with the OCP starting at offset `D`. They do not change policy observations or
-the solver formulation. Oracle commands can differ from actual hand velocity.
+With human motion enabled, `human_motion.method` defaults to `measured_velocity`.
+It also supports `augment_random_jerk` (a causal six-state UKF), `oracle_sine` (privileged sine
+**command** preview), and the two frozen 60 Hz predictors `ou_recenter` and
+`cooperative_feedback_history`. Each predictive method shares one control-step velocity sequence
+across delay compensation and NMPC, with the OCP starting at offset `D`.
+Oracle commands can differ from actual hand velocity.
 
 ```bash
 python scripts/acados_nmpc_unified_eval.py \

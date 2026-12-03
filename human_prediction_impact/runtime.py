@@ -122,6 +122,8 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
             if task["condition"]["delay"] > 0:
                 for name in PREDICTED_FIELDS:
                     row["predicted_" + name] = array(state["policy_predicted_" + name])
+            if "policy_frozen_preview_state" in state:
+                row["frozen_preview_state"] = array(state["policy_frozen_preview_state"])
             if "policy_arj_human_state" in state:
                 row.update(arj_state=array(state["policy_arj_human_state"]),
                            arj_fallback=array(state["policy_arj_fallback"]),
@@ -129,6 +131,7 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
             if task.get("preflight") or step % protocol["chunk_steps"] == 0:
                 preview = reconstruct_preview(
                     metadata["method"], row["human_measurement"], offsets,
+                    frozen_state=row.get("frozen_preview_state"), frozen_model=resolved.get("frozen_velocity_model"),
                     arj_state=row.get("arj_state"), lambda_j=metadata["lambda_j"],
                     **sine_params,
                     time_s=np.full(base.num_envs, step * base.cfg.decimation * base.physics_dt))

@@ -70,13 +70,21 @@ class FakePolicy:
     def __init__(self, plant, method):
         self.plant, self.human_motion_method = plant, method
         self.human_velocity_preview_offsets_s = torch.tensor([0., .1, .2])
+        from baselines.frozen_human_predictor import FrozenHumanPredictor
+        from utils.human_velocity_preview import FROZEN_METHODS
+        self.predictor = FrozenHumanPredictor(method, 2, "cpu", plant.step_dt, 2) if method in FROZEN_METHODS else None
         self.reset_ids = []
 
     def reset(self, ids=None):
+        if self.predictor is not None:
+            self.predictor.reset(slice(None) if ids is None else ids)
         self.reset_ids.append(None if ids is None else ids.clone())
 
     def get_resolved_metadata(self):
-        return {"resolved_policy_config": {"human_motion": {"arj": {"lambda_j": 1.}}}}
+        resolved = {"resolved_policy_config": {"human_motion": {"arj": {"lambda_j": 1.}}}}
+        if self.predictor is not None:
+            resolved["frozen_velocity_model"] = self.predictor.model
+        return resolved
 
     def act(self, obs, extras):
         v = self.plant.human_state()["human_vel_z"]
@@ -90,6 +98,10 @@ class FakePolicy:
                       "policy_human_velocity_preview": preview,
                       "acados_nmpc_solver_status": torch.zeros(2), "acados_nmpc_fallback": torch.zeros(2),
                       "acados_nmpc_solver_time": torch.ones(2)*.001}
+        if self.predictor is not None:
+            self.predictor.update(obs["policy"][:, :11], measured)
+            self.state.update(policy_human_velocity_preview=self.predictor.preview(),
+                              policy_frozen_preview_state=self.predictor.compact)
         if method == "augment_random_jerk":
             self.state.update(policy_arj_human_state=torch.stack([v, v*0, v*0], dim=-1).double(),
                               policy_arj_fallback=torch.zeros(2, dtype=torch.bool),

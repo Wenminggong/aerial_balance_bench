@@ -710,10 +710,10 @@ python scripts/analyze_human_motion_rollouts.py \
 | Measured velocity | `enabled: true, method: measured_velocity` | 实测手速常值延拓 |
 | ARJ | `enabled: true, method: augment_random_jerk` | 在线六维 UKF 后验的条件均值 |
 | Oracle | `enabled: true, method: oracle_sine` | 当前 episode 的正弦速度命令 |
+| Random-walk 专用 | `enabled: true, method: ou_recenter` | OU 漂移和手部位置回中 |
+| Cooperative 专用 | `enabled: true, method: cooperative_feedback_history` | 根据球、梁状态和短历史预测多步手速增量 |
 
-四种方法共用原有物理模型、目标函数、约束、响应模型及命令队列。开启人建模的
-三种方法共用六维阶段参数和同一个 solver 缓存；ARJ 配置不参与 code-generation
-fingerprint。原有 reactive/measured 标量 predictor 路径保留。
+各方法共用物理模型、目标函数、约束、响应模型及命令队列。开启人建模的方法共用六维阶段参数及 solver 缓存。冻结系数在 policy 层加载。两种专用方法使用当前动作前观测及 `extras['human_motion']['velocity_z']`，以 60 Hz 生成第 0 步至 D+N 步的手速预测，支持 D+N ≤ 60。单环境 reset 同时清除其手部位移和历史。实验选择、冻结参数来源和日志重建见[行为与运行命令](../human_prediction_impact/README.md#选择人行为)。
 
 ### 时间网格与输入契约
 

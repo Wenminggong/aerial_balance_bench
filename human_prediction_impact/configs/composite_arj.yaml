@@ -1,0 +1,18 @@
+# Variances at 60 Hz. State order [pb, vb, theta, vh, ah, jh], measurement
+# order [pb, vb, theta, omega, vh]. See docs/composite_arj_calibration.md.
+random-walk:
+  lambda_j: 3.0
+  alpha: 0.001
+  beta: 2.0
+  kappa: 0.0
+  process_covariance_diag: [1.0e-5, 1.0e-3, 1.0e-5, 2.0e-5, 2.0e-11, 2.0e-15]
+  measurement_covariance_diag: [1.0e-6, 1.0e-4, 1.0e-6, 1.0e-2, 1.0e-6]
+  initial_covariance_diag: [1.0e-5, 1.0e-3, 1.0e-5, 7.0e-14, 3.0e-10, 1.0e-14]
+cooperative:
+  lambda_j: 50.0
+  alpha: 0.001
+  beta: 2.0
+  kappa: 0.0
+  process_covariance_diag: [1.0e-5, 1.0e-3, 2.0e-11, 4.0e-4, 2.0e-14, 9.0e-14]
+  measurement_covariance_diag: [1.0e-6, 1.0e-4, 1.0e-6, 5.0e-5, 2.0e-4]
+  initial_covariance_diag: [1.0e-5, 1.0e-3, 1.0e-5, 1.0e-5, 2.0e-11, 5.0e-11]

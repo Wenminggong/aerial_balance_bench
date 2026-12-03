@@ -10,6 +10,10 @@ import h5py
 import numpy as np
 
 from .protocol import Condition, sha256
+try:
+    from ..utils.human_velocity_preview import FROZEN_METHODS, replay_frozen
+except ImportError:
+    from utils.human_velocity_preview import FROZEN_METHODS, replay_frozen
 
 GIB = 1024**3
 FIELDS = ("pb", "vb", "ab", "theta", "omega", "alpha", "drz", "vrz", "arz", "pg", "a_prev")
@@ -264,10 +268,19 @@ class CompactWriter:
 
 def reconstruct_preview(method: str, measurement: np.ndarray, offsets: np.ndarray,
                         *, arj_state=None, amplitude=None, period=None, phase=None, time_s=None,
-                        lambda_j=1.0) -> np.ndarray:
+                        lambda_j=1.0, frozen_model=None, frozen_state=None) -> np.ndarray:
     """CPU reconstruction, float64 arithmetic then float32 just like execution."""
     offsets = np.asarray(offsets, dtype=np.float64)
     base = np.asarray(measurement)
+    if method in FROZEN_METHODS:
+        if frozen_model is None or frozen_state is None:
+            raise ValueError("Frozen preview requires model and compact state")
+        indices = np.rint(offsets / frozen_model["step_dt"]).astype(int)
+        if (indices.ndim != 1 or not indices.size or np.any(indices < 0)
+                or not np.allclose(indices * frozen_model["step_dt"], offsets, rtol=0, atol=1e-7)):
+            raise ValueError("Frozen preview requires control-step offsets")
+        samples = list(replay_frozen(method, base, frozen_state, frozen_model, int(indices.max())))
+        return np.stack([samples[i] for i in indices], axis=-1)
     if method == "reactive":
         return np.zeros((*base.shape, len(offsets)), np.float32)
     if method == "measured_velocity":

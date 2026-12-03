@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 import math
 from pathlib import Path
@@ -32,6 +33,7 @@ from .acados_nmpc_core import (
 from .base_policy import BasePolicy, BasePolicyCfg, ObservationIndex
 from .model_state_predictor import VelocityModelStatePredictor, VelocityModelStatePredictorCfg
 from .human_motion_estimator import AugmentRandomJerkCfg, AugmentRandomJerkEstimator
+from .frozen_human_predictor import FROZEN_METHODS, FrozenHumanPredictor
 
 
 LEGACY_OBSERVATION_FIELDS = (
@@ -157,8 +159,8 @@ class AcadosNMPCPolicy(BasePolicy):
             getattr(cfg.human_motion, "method", "measured_velocity")
             if cfg.human_motion.enabled else "reactive"
         )
-        if self.human_motion_method not in {"reactive", "measured_velocity", "augment_random_jerk", "oracle_sine"}:
-            raise ValueError("human_motion.method must be measured_velocity, augment_random_jerk, or oracle_sine.")
+        if self.human_motion_method not in {"reactive", "measured_velocity", "augment_random_jerk", "oracle_sine", *FROZEN_METHODS}:
+            raise ValueError(f"Unknown human_motion.method: {self.human_motion_method}")
         if cfg.human_motion.enabled and self.human_motion_method == "reactive":
             raise ValueError("Use human_motion.enabled=false to select reactive control.")
         self._human_preview_offsets_s = torch.arange(
@@ -173,6 +175,11 @@ class AcadosNMPCPolicy(BasePolicy):
             if self.human_motion_method == "augment_random_jerk" else None
         )
 
+        self.frozen_predictor = (
+            FrozenHumanPredictor(self.human_motion_method, num_envs, self.device, self.step_dt,
+                                 self.reference_base_offset + self.n_horizon)
+            if self.human_motion_method in FROZEN_METHODS else None
+        )
         build_root = Path(cfg.build_root).expanduser()
         if not build_root.is_absolute():
             build_root = Path(__file__).resolve().parents[1] / build_root
@@ -240,6 +247,8 @@ class AcadosNMPCPolicy(BasePolicy):
         self.human_velocity_measurement[ids] = 0.0
         if self.human_estimator is not None:
             self.human_estimator.reset(ids)
+        if self.frozen_predictor is not None:
+            self.frozen_predictor.reset(ids)
         self.model_state[ids] = 0.0
         self.action[ids] = 0.0
         self.reference_pg[ids] = 0.0
@@ -279,7 +288,7 @@ class AcadosNMPCPolicy(BasePolicy):
         legacy = raw[:, self._field_indices["legacy"]]
         human_velocity_z = self._prepare_human_preview(legacy, extras)
         human_input = {"human_velocity_z": human_velocity_z}
-        if self.human_motion_method in {"augment_random_jerk", "oracle_sine"}:
+        if self.human_motion_method not in {"reactive", "measured_velocity"}:
             human_input = {"human_velocity_sequence": self.human_velocity_preview[:, :self.reference_base_offset + 1]}
         if self.state_predictor.active:
             delay_refs = raw[:, self._field_indices["predictor_pg"]]
@@ -401,6 +410,11 @@ class AcadosNMPCPolicy(BasePolicy):
         if self.human_estimator is not None:
             self.human_estimator.update(legacy, measurement)
             preview = self.human_estimator.preview_velocity(self._human_preview_offsets_s)
+        elif self.frozen_predictor is not None:
+            self.frozen_predictor.update(legacy, measurement)
+            preview = self.frozen_predictor.preview()
+            if not torch.isfinite(preview).all():
+                raise ValueError("Nonfinite frozen human velocity preview")
         elif self.human_motion_method == "oracle_sine":
             section = extras["human_motion"]
             preview = section.get("velocity_command_preview")
@@ -447,6 +461,8 @@ class AcadosNMPCPolicy(BasePolicy):
             "policy_human_velocity_measurement_z": self.human_velocity_measurement,
             "policy_human_velocity_preview": self.human_velocity_preview,
             "policy_human_preview_offsets_s": self._human_preview_offsets_s.expand(self.num_envs, -1),
+            **({"policy_frozen_preview_state": self.frozen_predictor.compact}
+               if self.frozen_predictor is not None else {}),
             **(self.human_estimator.get_state() if self.human_estimator is not None else {}),
             "acados_nmpc_state_pb": self.model_state[:, 0],
             "acados_nmpc_state_vb": self.model_state[:, 1],
@@ -486,12 +502,17 @@ class AcadosNMPCPolicy(BasePolicy):
             "parameter_dimension": parameter_dimension(self.controller_cfg),
             "human_motion_enabled": self.cfg.human_motion.enabled,
             "human_motion_method": self.human_motion_method,
+            **({"frozen_velocity_model": deepcopy(self.frozen_predictor.model)}
+               if self.frozen_predictor is not None else {}),
             "human_motion_assumption": {
+                "ou_recenter": "ou_drift_with_position_recentering",
+                "cooperative_feedback_history": "multistep_feedback_regression_with_causal_history",
                 "reactive": "zero_velocity", "measured_velocity": "constant_velocity",
                 "augment_random_jerk": "augmented_random_jerk_conditional_mean", "oracle_sine": "sine_command_preview",
             }[self.human_motion_method],
             "human_preview_discretization": "control_step_left_endpoint_hold",
             "human_preview_source": {
+                "ou_recenter": "frozen_ou_recenter", "cooperative_feedback_history": "frozen_cooperative_feedback_history",
                 "reactive": "zero", "measured_velocity": "current_measured_joint_velocity",
                 "augment_random_jerk": "causal_ukf_conditional_mean",
                 "oracle_sine": "manager_sine_velocity_command_preview",
@@ -517,6 +538,8 @@ class AcadosNMPCPolicy(BasePolicy):
         self.state_predictor.to(device)
         if self.human_estimator is not None:
             self.human_estimator.to(device)
+        if self.frozen_predictor is not None:
+            self.frozen_predictor.to(device)
         self.device = device
         return self
 

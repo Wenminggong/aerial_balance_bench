@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..storage import FIELDS, PREDICTED_FIELDS, load_raw, reconstruct_preview, sine_preview_parameters, write_json
+from ..storage import FROZEN_METHODS, replay_frozen, FIELDS, PREDICTED_FIELDS, load_raw, reconstruct_preview, sine_preview_parameters, write_json
 
 
 def error_metrics(prediction, truth, mask) -> dict:
@@ -77,6 +77,13 @@ def forecasts(raw: dict) -> dict:
     state[lengths, env] = raw["terminal_observations"]
     result = {"human_velocity": {}, "oracle_command": {}, "delay_state": None}
     sine_params = sine_preview_parameters(meta["method"], initial)
+    frozen = None
+    if meta["method"] in FROZEN_METHODS:
+        model = meta["resolved_policy"]["frozen_velocity_model"]
+        np.testing.assert_allclose(meta["offsets"], np.arange(len(meta["offsets"]))*model["step_dt"],
+                                   rtol=0, atol=1e-7)
+        frozen = replay_frozen(meta["method"], raw["human_measurement"], raw["frozen_preview_state"],
+                               model, len(meta["offsets"])-1)
     for lead, offset in enumerate(meta["offsets"]):
         if lead > steps:
             result["human_velocity"][str(lead)] = {"count": 0, "mae": None, "rmse": None}
@@ -86,11 +93,14 @@ def forecasts(raw: dict) -> dict:
         count = min(steps, steps + 1 - lead)
         k = np.arange(count)[:, None]
         mask = (k < lengths) & (k + lead <= lengths)
-        prediction = reconstruct_preview(
-            meta["method"], raw["human_measurement"][:count], np.array([offset]),
-            arj_state=raw.get("arj_state", None)[:count] if "arj_state" in raw else None,
-            **sine_params, lambda_j=meta["lambda_j"],
-            time_s=k * meta["decimation"] * meta["physics_dt"])[..., 0]
+        if frozen is not None:
+            prediction = next(frozen)[:count]
+        else:
+            prediction = reconstruct_preview(
+                meta["method"], raw["human_measurement"][:count], np.array([offset]),
+                arj_state=raw.get("arj_state", None)[:count] if "arj_state" in raw else None,
+                **sine_params, lambda_j=meta["lambda_j"],
+                time_s=k * meta["decimation"] * meta["physics_dt"])[..., 0]
         result["human_velocity"][str(lead)] = error_metrics(prediction, actual[lead:lead+count], mask)
         if meta["method"] == "oracle_sine":
             result["oracle_command"][str(lead)] = error_metrics(prediction, command[lead:lead+count], mask)

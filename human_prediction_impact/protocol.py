@@ -10,6 +10,11 @@ from pathlib import Path
 
 import yaml
 
+try:
+    from ..utils.human_velocity_preview import BEHAVIOR_PREDICTORS, BUNDLE_PATH
+except ImportError:
+    from utils.human_velocity_preview import BEHAVIOR_PREDICTORS, BUNDLE_PATH
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = Path(__file__).parent / "configs/sine_300.yaml"
 GRID_DESIGN = "delay_tau_grid"
@@ -23,12 +28,15 @@ GRID_ONLY_SOURCES = {
 METHODS = ("reactive", "measured_velocity", "augment_random_jerk", "oracle_sine")
 HUMAN_BEHAVIORS = ("sine", "cooperative", "random-walk")
 HUMAN_PROFILES = DEFAULT_CONFIG.with_name("composite_humans.yaml")
+ARJ_PROFILES = DEFAULT_CONFIG.with_name("composite_arj.yaml")
 SINE_FIELDS = ("amplitude_range", "period_s_range", "phase_rad_range", "human_max_acc")
 OU_STREAM_VERSION = 1
 
 
 def study_methods(cfg: dict) -> tuple[str, ...]:
-    return METHODS if cfg.get("human_behavior", "sine") == "sine" else METHODS[:3]
+    if cfg.get("human_behavior", "sine") == "sine":
+        return METHODS
+    return (*METHODS[:2], cfg.get("prediction_method", METHODS[2]))
 
 
 def composite_profile(mode: str) -> dict:
@@ -36,7 +44,8 @@ def composite_profile(mode: str) -> dict:
     return {**profiles["shared"], **profiles[mode]}
 
 
-def load_protocol(path: Path = DEFAULT_CONFIG, *, human_behavior: str | None = None) -> dict:
+def load_protocol(path: Path = DEFAULT_CONFIG, *, human_behavior: str | None = None,
+                  calibrated_arj: bool = False) -> dict:
     cfg = yaml.safe_load(path.read_text())
     if not isinstance(cfg, dict):
         raise ValueError("Expected a protocol mapping")
@@ -44,6 +53,13 @@ def load_protocol(path: Path = DEFAULT_CONFIG, *, human_behavior: str | None = N
     mode = cfg.get("human_behavior", human_behavior or "sine")
     if mode not in HUMAN_BEHAVIORS or (human_behavior is not None and mode != human_behavior):
         raise ValueError(f"Human behavior mismatch or unknown mode: {mode!r}, requested {human_behavior!r}")
+    if calibrated_arj or "arj_parameters" in cfg:
+        if mode == "sine":
+            raise ValueError("Composite ARJ calibration requires random-walk or cooperative")
+        parameters = yaml.safe_load(ARJ_PROFILES.read_text())[mode]
+        if cfg.setdefault("arj_parameters", parameters) != parameters:
+            raise ValueError(f"ARJ parameters differ from the calibrated {mode} profile")
+        expected.add("arj_parameters")
     if mode != "sine":
         profile = composite_profile(mode)
         if "human_behavior" not in cfg:
@@ -52,7 +68,13 @@ def load_protocol(path: Path = DEFAULT_CONFIG, *, human_behavior: str | None = N
                 if key not in cfg:
                     raise ValueError(f"Design template is missing {key}")
                 del cfg[key]
+            if "arj_parameters" not in cfg:
+                cfg["prediction_method"] = BEHAVIOR_PREDICTORS[mode]
             cfg.update(human_behavior=mode, human_parameters=profile, ou_stream_version=OU_STREAM_VERSION)
+        if "prediction_method" in cfg:
+            if cfg["prediction_method"] != BEHAVIOR_PREDICTORS[mode] or "arj_parameters" in cfg:
+                raise ValueError(f"Incompatible prediction method and ARJ settings for {mode}")
+            expected.add("prediction_method")
         expected.difference_update(SINE_FIELDS)
         expected.update(("human_behavior", "human_parameters", "ou_stream_version"))
         if cfg.get("ou_stream_version") != OU_STREAM_VERSION:
@@ -143,8 +165,8 @@ def preflight_tasks(cfg: dict | None = None) -> list[dict]:
         cases = [(conditions(cfg)[-1], m) for m in methods]
     else:
         cases = [(Condition(), m) for m in methods]
-        cases += [(Condition(delay=30), METHODS[2]), (Condition(tau_ms=500), METHODS[2]),
-                  (Condition(horizon=5), METHODS[2])]
+        cases += [(Condition(delay=30), methods[2]), (Condition(tau_ms=500), methods[2]),
+                  (Condition(horizon=5), methods[2])]
     return [{"id": f"preflight/{c.key}/{m}", "condition": asdict(c), "method": m,
              "preflight": True} for c, m in cases]
 
@@ -192,6 +214,8 @@ def generate_configs(cfg: dict, task: dict, study: Path, attempt: Path) -> tuple
                  "state_predictor": {"enabled": True, "delay_step": c.delay,
                                      "velocity_response_enabled": True, "velocity_response_tau_s": tau,
                                      "velocity_response_gain": 1., "velocity_response_bias": 0.}}
+    if task["method"] == "augment_random_jerk" and "arj_parameters" in cfg:
+        overrides["human_motion"]["arj"] = deepcopy(cfg["arj_parameters"])
     run = {"env_config": str(attempt / "environment.yaml"),
            "policy_config": str(ROOT / "baselines/configs/acados_nmpc_unified.yaml"),
            "seed": cfg["seed"], "policy_overrides": overrides,
@@ -229,6 +253,10 @@ def fingerprint(cfg: dict) -> tuple[str, dict[str, str]]:
     grid = cfg.get("design") == GRID_DESIGN
     mode = cfg.get("human_behavior", "sine")
     excluded = set() if grid else GRID_ONLY_SOURCES.copy()
+    if "prediction_method" not in cfg:
+        excluded.add(BUNDLE_PATH.relative_to(ROOT))
+    if "arj_parameters" not in cfg:
+        excluded.add(ARJ_PROFILES.relative_to(ROOT))
     if mode == "sine":
         excluded.add(HUMAN_PROFILES.relative_to(ROOT))
     else:
