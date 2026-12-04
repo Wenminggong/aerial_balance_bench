@@ -4,17 +4,18 @@ task_name: unified_tracking
 interface_name: velocity
 env:
   seed: 2026
-  num_envs: 1000
-  episode_length_s: 20.0
+  num_envs: 2000
+  episode_length_s: 30.0
   device: cuda:0
 unified_tracking_task:
   trajectory_types: [constant]
   trajectory_type_weights: [1.0]
-  constant_goal_range: [0.2, 0.5]
+  constant_goal_range: [0.1, 0.6]
   constant_initialization_mode: independent_uniform
-  initial_ball_position_range: [0.10, 0.60]
-  min_initial_reference_distance: 0.05
-  random_ramp_dwell_num_segments: 7
+  initial_ball_position_range: [0.05, 0.65]
+  min_initial_reference_distance: 0.0
+  random_ramp_dwell_num_segments: 12
+  max_error_for_failure: 0.60
 velocity_interface:
   max_acc: 5.0
   max_velocity: 0.0
@@ -92,10 +93,10 @@ robustness:
   human_vel_td: 0.0
   human_angle_max_theta_change_deg: 0.1
 unified_tracking_evaluator:
-  episode_length_s: 20.0
-  num_eval_episodes: 1000
+  episode_length_s: 30.0
+  num_eval_episodes: 2000
 runner:
-  target_episodes: 1000
+  target_episodes: 2000
   max_steps: null
   render: false
   save_rollout: true
