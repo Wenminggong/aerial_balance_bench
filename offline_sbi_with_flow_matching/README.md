@@ -2,6 +2,10 @@
 
 用三组 `_03` 仿真训练固定目标球位的后验估计器，在冻结权重后回放仿真测试与真人试验。原实验比较种子 2026 下的两个 FMPE 模型，扩展实验比较六种配置、三个训练种子和一个解析先验。
 
+## 仿真与实物的人端行为差异
+
+用目标和起始球位匹配的轨迹比较手速、纠偏时机及球–梁响应，再在相同的实物状态历史上比较级联 PID、一阶响应、纯延迟和状态反馈。运行 `python -m offline_sbi_with_flow_matching.behavior_gap` 可重建 `results/sim03_real_behavior_gap/` 下的数表与图。[分析结果与下一批仿真采集建议](docs/sim03_real_behavior_gap.md)
+
 ## 少量实物数据上的 FMCPE 校正
 
 用已冻结的 GRU + FMPE 主干比较仅目标校正、仅观测校正和双流联合校正。观测校正分别作用于原始五通道轨迹和 GRU 的四维主成分。每轮外折用 14 条实物试验拟合，留出 7 条评估。运行前需要本仓库原 `sbi_03_seed2026`、`sbi_03_ablation_3seed_v1` 和连续贝叶斯 `real/formal_001` 归档及其原始数据。[数据、模型和统计协议](docs/fmcpe_calibration.md)
