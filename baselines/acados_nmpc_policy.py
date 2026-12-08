@@ -125,6 +125,7 @@ class AcadosNMPCPolicy(BasePolicy):
         step_dt: float,
         *,
         raw_observation_fields: Sequence[str],
+        human_vel_max_acc: float | None = None,
     ):
         super().__init__(cfg, num_envs, device)
         self.step_dt = float(step_dt)
@@ -176,8 +177,10 @@ class AcadosNMPCPolicy(BasePolicy):
         )
 
         self.frozen_predictor = (
-            FrozenHumanPredictor(self.human_motion_method, num_envs, self.device, self.step_dt,
-                                 self.reference_base_offset + self.n_horizon)
+            FrozenHumanPredictor(
+                self.human_motion_method, num_envs, self.device, self.step_dt,
+                self.reference_base_offset + self.n_horizon, human_vel_max_acc=human_vel_max_acc,
+            )
             if self.human_motion_method in FROZEN_METHODS else None
         )
         build_root = Path(cfg.build_root).expanduser()
@@ -506,7 +509,7 @@ class AcadosNMPCPolicy(BasePolicy):
                if self.frozen_predictor is not None else {}),
             "human_motion_assumption": {
                 "ou_recenter": "ou_drift_with_position_recentering",
-                "cooperative_feedback_history": "multistep_feedback_regression_with_causal_history",
+                "cooperative_feedback_history": "acceleration_limited_multistep_feedback_regression_with_causal_history",
                 "reactive": "zero_velocity", "measured_velocity": "constant_velocity",
                 "augment_random_jerk": "augmented_random_jerk_conditional_mean", "oracle_sine": "sine_command_preview",
             }[self.human_motion_method],

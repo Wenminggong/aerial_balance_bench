@@ -7,6 +7,7 @@ import numpy as np
 from numba import njit, prange
 
 from baselines.base_policy import ObservationIndex as O
+from utils.human_velocity_preview import acceleration_limited_samples, hand_velocity_step_limit
 
 DT = 1 / 60
 KNOTS = np.array([0, 1, 3, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60])
@@ -78,12 +79,19 @@ def forecast(spec, v, q, drift, features, leads):
         raise ValueError(f"Unknown predictor {spec['kind']}")
     # Each row contains an intercept and coefficients for standardized features.
     weights = np.asarray(spec["weights"])
-    right = np.maximum(1, np.searchsorted(KNOTS, leads))
+    constrained = "max_acceleration_m_s2" in spec
+    steps = np.arange(leads.max() + 1) if constrained else leads
+    right = np.maximum(1, np.searchsorted(KNOTS, steps))
     left = right - 1
-    frac = ((leads - KNOTS[left]) / (KNOTS[right] - KNOTS[left]))[:, None]
+    frac = ((steps - KNOTS[left]) / (KNOTS[right] - KNOTS[left]))[:, None]
     coefficients = weights[left] + frac * (weights[right] - weights[left])
     standardized = (features - spec["mean"]) / spec["scale"]
-    return v[..., None] + coefficients[:, 0] + standardized @ coefficients[:, 1:].T
+    targets = v[..., None] + coefficients[:, 0] + standardized @ coefficients[:, 1:].T
+    if constrained:
+        change = hand_velocity_step_limit(spec["max_acceleration_m_s2"], DT)
+        samples = acceleration_limited_samples(v, np.moveaxis(targets[..., 1:], -1, 0), change, np)
+        return np.stack(tuple(samples), axis=-1)[..., leads]
+    return targets
 
 
 class CausalHistory:

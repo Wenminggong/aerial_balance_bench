@@ -7,7 +7,15 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from ..storage import OU_FIELD
+from ..storage import OU_FIELD, PHYSICS_FAILURE
+
+
+def _observed_lengths(f):
+    lengths = f["lengths"][:]
+    if "termination_reason" in f["data"]:
+        reasons = f["data/termination_reason"][:]
+        lengths = lengths - ((reasons[lengths-1, np.arange(len(lengths))] & PHYSICS_FAILURE) != 0)
+    return lengths
 
 
 def _check_composite(f: h5py.File, cfg: dict) -> None:
@@ -28,7 +36,7 @@ def _check_composite(f: h5py.File, cfg: dict) -> None:
         values = initial[key][:]
         if not np.all((np.float32(low) <= values) & (values <= np.float32(high))):
             raise ValueError(f"Preflight: {key} outside sampled range")
-    lengths = f["lengths"][:]
+    lengths = _observed_lengths(f)
     cmd = data["human_target_vel_z"][:]
     valid = np.arange(len(cmd))[:, None] < lengths
     if not all(np.isfinite(data[k][:][valid]).all() for k in (OU_FIELD, "human_vel_z", "human_acc_z",
@@ -66,7 +74,7 @@ def verify_grid_preflight(attempt: Path, cfg: dict, condition: dict) -> None:
             raise ValueError("Grid preflight: sampled delay or response tau outside its cell")
         # Only compare boundaries for which the queued command originated in
         # this episode. HDF5 retains the terminal transition before autoreset.
-        for env, (d, length) in enumerate(zip(delays.astype(int), f["lengths"][:])):
+        for env, (d, length) in enumerate(zip(delays.astype(int), _observed_lengths(f))):
             if length > d:
                 np.testing.assert_array_equal(data["command_z"][:length-d, env],
                                               data["velocity_response_input_z"][d:length, env])

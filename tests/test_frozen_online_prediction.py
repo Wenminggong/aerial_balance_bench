@@ -1,5 +1,6 @@
 """Full-preview parity, lifecycle and delay/OCP alignment with the frozen offline models."""
 
+from copy import deepcopy
 from unittest.mock import Mock
 
 import numpy as np
@@ -38,6 +39,9 @@ def test_live_full_preview_and_logging(monkeypatch, method, delay, horizon):
         actual = policy.human_velocity_preview.numpy()
         np.testing.assert_allclose(actual, expected, atol=1e-7, rtol=1e-6)
         np.testing.assert_array_equal(actual[:, 0], v.numpy())
+        if method == "cooperative_feedback_history":
+            assert np.abs(np.diff(actual, axis=1)).max() <= 0.5 / 60 + 1e-7
+            np.testing.assert_allclose(independent.preview([2, 0, 2]), actual[:, [2, 0, 2]], atol=1e-7)
         np.testing.assert_array_equal(policy.controller.last_parameters[..., 5], actual[:, delay:])
         np.testing.assert_array_equal(
             delay_predict.call_args.kwargs["human_velocity_sequence"], actual[:, : delay + 1]
@@ -53,6 +57,42 @@ def test_live_full_preview_and_logging(monkeypatch, method, delay, horizon):
         np.testing.assert_allclose(reconstructed, actual, atol=1e-7, rtol=1e-6)
         assert "policy_arj_human_state" not in state and torch.isfinite(output).all()
     assert policy.get_resolved_metadata()["frozen_velocity_model"] == model
+
+
+@pytest.mark.parametrize("acceleration", [0.5, 0.12, 0.0])
+def test_cooperative_step_limit_reversals_and_legacy_replay(acceleration):
+    method = "cooperative_feedback_history"
+    predictor = FrozenHumanPredictor(method, 2, "cpu", 1 / 60, 5, human_vel_max_acc=acceleration)
+    assert predictor.model["spec"]["max_acceleration_m_s2"] == acceleration
+    predictor.v[:] = torch.tensor([0.25, -0.25])
+    predictor.compact[:] = torch.tensor([[0.5, -0.5, 2.5], [-0.5, 0.5, -2.5]])
+    # Knots at steps 1, 3 and 6 produce reversals before the last requested step.
+    raw_delta = np.array([0, 0.5, 0, -0.5, 0.5, 1.5])
+    limited_delta = np.array([0, 1, 0, -1, 0, 1]) * acceleration / 60
+    v = predictor.v.numpy()
+    sign = np.sign(v)[:, None]
+    expected = (v[:, None] + sign * limited_delta).astype(np.float32)
+    np.testing.assert_array_equal(predictor.preview().numpy(), expected)
+    np.testing.assert_array_equal(predictor.preview().numpy(), expected)
+    steps = [4, 0, 2, 4, 5, 1, 3]
+    replay_args = (method, v, np.asarray(steps) / 60)
+    replay_state = predictor.compact.numpy()
+    np.testing.assert_array_equal(
+        reconstruct_preview(*replay_args, frozen_state=replay_state, frozen_model=predictor.model),
+        expected[:, steps],
+    )
+    legacy = deepcopy(predictor.model)
+    del legacy["spec"]["max_acceleration_m_s2"]
+    np.testing.assert_array_equal(
+        reconstruct_preview(*replay_args, frozen_state=replay_state, frozen_model=legacy),
+        (v[:, None] + sign * raw_delta[steps]).astype(np.float32),
+    )
+
+
+@pytest.mark.parametrize("invalid", [-0.1, float("nan"), float("inf")])
+def test_invalid_cooperative_hand_acceleration(invalid):
+    with pytest.raises(ValueError, match="Hand acceleration"):
+        FrozenHumanPredictor("cooperative_feedback_history", 2, "cpu", 1 / 60, 5, human_vel_max_acc=invalid)
 
 
 @pytest.mark.parametrize("method,mode", zip(METHODS, ("random-walk", "cooperative")))

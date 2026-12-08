@@ -43,9 +43,19 @@ def human_motion_section(cfg: dict, rows: list, forecasts: list) -> list[str]:
         lead = row["delay"] + row["horizon"]
         endpoint = leads[row["condition"], row["method"], lead]
         errors = [f"{endpoint[k]:.5f}" if endpoint["count"] else "—" for k in ("mae", "rmse")]
-        section.append(f"|{row['condition']}|{row['method']}|{row['hand_speed_p95']:.5f}|{row['hand_speed_max']:.5f}|"
+        speeds = ["—" if row[k] is None else f"{row[k]:.5f}" for k in ("hand_speed_p95", "hand_speed_max")]
+        section.append(f"|{row['condition']}|{row['method']}|{speeds[0]}|{speeds[1]}|"
                        f"{lead/cfg['control_hz']:.3f}|" + "|".join(errors) + "|")
     return section
+
+
+def physics_failure_section(rows: list) -> list[str]:
+    selected = [r for r in rows if r.get("physics_failure_events", 0)]
+    if not selected:
+        return []
+    return ["", "## 物理数值故障", "", "首个 episode 的失败计入完成率和惩罚 RMSE。事件总数也包含 autoreset 后的故障。",
+            "", "|条件|方法|首次 episode 失败数|全部故障环境步|", "|---|---|---:|---:|",
+            *[f"|{r['condition']}|{r['method']}|{r['physics_failed_first_episodes']}|{r['physics_failure_events']}|" for r in selected]]
 
 
 def generate_report(study: Path, manifest: dict, cfg: dict) -> None:
@@ -147,7 +157,9 @@ def generate_report(study: Path, manifest: dict, cfg: dict) -> None:
             "各方法共享代价、约束及执行响应配置。tau=0 表示零目标响应时间常数，保留物理补偿。",
             *(["Oracle 是控制边界的正弦速度命令采样，区间内采用常值。"] if mode == "sine" else []), "",
             "## 结果", "", "|条件|方法|完成20s比例|RMSE(m)|失败惩罚RMSE(m)|", "|---|---|---:|---:|---:|"]
-    text += [f"|{r['condition']}|{r['method']}|{r['survival']:.3f}|{r['rmse']:.5f}|{r['failure_penalized_rmse']:.5f}|" for r in rows]
+    for r in rows:
+        rmse = "—" if r["rmse"] is None else f"{r['rmse']:.5f}"
+        text.append(f"|{r['condition']}|{r['method']}|{r['survival']:.3f}|{rmse}|{r['failure_penalized_rmse']:.5f}|")
     text += ["", "仅统计每个环境首个 episode，保留失败样本。失败惩罚RMSE对失败后的剩余步采用0.5m误差。",
              "维持误差仅对存活 episode 的5–20s统计。benchmark原指标定义保持不变。",
              "[完整指标](tables/results.csv) · [逐点95%区间](tables/intervals.csv) · "
@@ -178,5 +190,5 @@ def generate_report(study: Path, manifest: dict, cfg: dict) -> None:
                 fields.append((row.get("arj_fallback"), 100))
             values = [f"{v*scale:.4f}" if v is not None else "—" for v, scale in fields]
             text.append(f"|{row['condition']}|{row['method']}|" + "|".join(values) + "|")
-    text += human_motion_section(cfg, rows, forecast_rows)
+    text += physics_failure_section(rows) + human_motion_section(cfg, rows, forecast_rows)
     (study / "report.md").write_text("\n".join(text)+"\n")

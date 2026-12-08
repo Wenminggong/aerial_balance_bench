@@ -170,7 +170,8 @@ class AerialBalanceEnv(DirectRLEnv):
         self.robustness.after_command_update(self, command)
         self.robustness.prepare_human_step(self)
 
-        for _ in range(self.cfg.decimation):
+        physics_monitor = getattr(self, "physics_monitor", None)
+        for substep in range(1, self.cfg.decimation + 1):
             self._sim_step_counter += 1
             self._apply_action()
             self.robustness.before_physics_step(self)
@@ -182,6 +183,8 @@ class AerialBalanceEnv(DirectRLEnv):
             ):
                 self.sim.render()
             self.scene.update(dt=self.physics_dt)
+            if physics_monitor is not None:
+                physics_monitor.observe(self, substep)
             self.robustness.after_physics_step(self)
 
         self.episode_length_buf += 1
@@ -189,6 +192,13 @@ class AerialBalanceEnv(DirectRLEnv):
         self._update_state_from_sim()
 
         self.reset_terminated[:], self.reset_time_outs[:] = self._get_dones()
+        invalid_sample = None
+        if physics_monitor is not None and physics_monitor.failed_ids:
+            fault_ids = sorted(physics_monitor.failed_ids)
+            invalid_sample = torch.zeros_like(self.reset_terminated)
+            invalid_sample[fault_ids] = True
+            self.reset_terminated[fault_ids] = True
+            self.reset_time_outs[fault_ids] = False
         self.reward_buf = self._get_rewards()
         self.reset_buf = self.reset_terminated | self.reset_time_outs
 
@@ -196,6 +206,8 @@ class AerialBalanceEnv(DirectRLEnv):
         evaluator_kwargs = {}
         if self.cfg.task_name == "unified_tracking":
             evaluator_kwargs["trajectory_type_id"] = self.task.trajectory_type_id
+            if invalid_sample is not None:
+                evaluator_kwargs["invalid_sample"] = invalid_sample
         benchmark_metrics = self.evaluator.update(
             state,
             self.reset_terminated,
@@ -207,9 +219,22 @@ class AerialBalanceEnv(DirectRLEnv):
 
         reset_env_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
         if reset_env_ids.numel() > 0:
-            self._reset_idx(reset_env_ids)
+            if invalid_sample is None:
+                self._reset_idx(reset_env_ids)
+            else:
+                self._reset_idx(reset_env_ids, physics_failure_ids=fault_ids)
+            if physics_monitor is not None:
+                physics_monitor.after_episode_reset(reset_env_ids)
 
         self.obs_buf = self._get_observations()
+        if invalid_sample is not None:
+            self.extras["step"]["physics_numerical_failure"] = invalid_sample
+            recovered = (self.obs_buf["policy"], self.drone_rope_plank.data.joint_pos,
+                         self.drone_rope_plank.data.joint_vel,
+                         self.drone_rope_plank.data.body_state_w[:, self.drone_body_ids[0]],
+                         self.ball.data.root_state_w)
+            if not all(torch.isfinite(value[invalid_sample]).all() for value in recovered):
+                raise FloatingPointError(f"Physics autoreset failed for environments {fault_ids}")
         return self.obs_buf, self.reward_buf, self.reset_terminated, self.reset_time_outs, self.extras
 
     def _setup_scene(self):
@@ -225,7 +250,8 @@ class AerialBalanceEnv(DirectRLEnv):
         light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
         light_cfg.func("/World/Light", light_cfg)
 
-    def _reset_idx(self, env_ids: Sequence[int] | torch.Tensor):
+    def _reset_idx(self, env_ids: Sequence[int] | torch.Tensor, *,
+                   physics_failure_ids: Sequence[int] | None = None):
         env_ids = torch.as_tensor(env_ids, dtype=torch.long, device=self.device)
         if env_ids.numel() == 0:
             return
@@ -237,6 +263,11 @@ class AerialBalanceEnv(DirectRLEnv):
 
         self.task.sample_reset(self, env_ids)
         self.control_interface.reset(env_ids, env=self)
+        if physics_failure_ids is not None:
+            # The response model seeds itself from vrz before the usual state
+            # refresh. A failed episode's terminal velocity may be NaN.
+            self.vrz[physics_failure_ids] = self.drone_rope_plank.data.body_lin_vel_w[
+                physics_failure_ids, self.drone_body_ids[0], 2]
         self.robustness.reset(self, env_ids)
         self.episode_physics_length_buf[env_ids] = 0
         self.scene.write_data_to_sim()
@@ -367,6 +398,7 @@ class AerialBalanceEnv(DirectRLEnv):
                 self.device,
                 self.step_dt,
                 cfg.sim.gravity,
+                physics_dt=self.physics_dt,
             )
         if cfg.interface_name == "position":
             return PositionInterface(

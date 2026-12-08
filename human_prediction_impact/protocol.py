@@ -45,11 +45,29 @@ def composite_profile(mode: str) -> dict:
 
 
 def load_protocol(path: Path = DEFAULT_CONFIG, *, human_behavior: str | None = None,
-                  calibrated_arj: bool = False) -> dict:
+                  calibrated_arj: bool = False, physics_hz: int | None = None,
+                  physics_failure_mode: str | None = None, passive_joint_armature: float | None = None) -> dict:
     cfg = yaml.safe_load(path.read_text())
     if not isinstance(cfg, dict):
         raise ValueError("Expected a protocol mapping")
+    if physics_hz is not None:
+        cfg["physics_hz"] = physics_hz
+    if physics_failure_mode is not None:
+        cfg["physics_failure_mode"] = physics_failure_mode
     expected = set(yaml.safe_load(DEFAULT_CONFIG.read_text()))
+    if passive_joint_armature is not None:
+        cfg["passive_joint_armature"] = passive_joint_armature
+    if "passive_joint_armature" in cfg:
+        inertia = cfg["passive_joint_armature"]
+        if type(inertia) not in (float, int) or not math.isfinite(inertia) or inertia < 0:
+            raise ValueError("passive_joint_armature must be finite and nonnegative (kg m²)")
+        expected.add("passive_joint_armature")
+    if "physics_failure_mode" in cfg:
+        if cfg["physics_failure_mode"] not in ("raise", "isolate"):
+            raise ValueError("physics_failure_mode must be raise or isolate")
+        expected.add("physics_failure_mode")
+    if cfg["physics_hz"] not in (180, 360):
+        raise ValueError("Supported physics_hz values are 180 and 360")
     mode = cfg.get("human_behavior", human_behavior or "sine")
     if mode not in HUMAN_BEHAVIORS or (human_behavior is not None and mode != human_behavior):
         raise ValueError(f"Human behavior mismatch or unknown mode: {mode!r}, requested {human_behavior!r}")
@@ -99,7 +117,7 @@ def load_protocol(path: Path = DEFAULT_CONFIG, *, human_behavior: str | None = N
     if cfg["num_envs"] != cfg["episodes"]:
         raise ValueError("One first episode per environment is required")
     # This entrypoint implements a fixed research protocol, not a generic sweep language.
-    fixed = {"control_hz": 60, "physics_hz": 180, "episode_length_s": 20.0,
+    fixed = {"control_hz": 60, "episode_length_s": 20.0,
              "delay_steps": [0, 6, 12, 18, 24, 30], "tau_ms": [0, 100, 200, 300, 400, 500],
              "horizons": [5, 10, 15, 20, 25, 30], "delay_jitter": 2, "tau_jitter_ms": 20}
     if cfg.get("design") == GRID_DESIGN:
@@ -188,6 +206,10 @@ def generate_configs(cfg: dict, task: dict, study: Path, attempt: Path) -> tuple
         constant_initialization_mode="independent_uniform", initial_ball_position_range=[.1, .6],
         min_initial_reference_distance=.05)
     env["sim"] = {"dt": 1 / cfg["physics_hz"], "decimation": cfg["physics_hz"] // cfg["control_hz"]}
+    if "passive_joint_armature" in cfg:
+        env["sim"]["passive_joint_armature"] = cfg["passive_joint_armature"]
+    if cfg["physics_hz"] != 180:
+        env["velocity_interface"]["propulsor_reference_dt_s"] = 1 / 180
     env["reference_preview"].update(enabled=True, future_steps=60)
     r = env["robustness"]
     tau = c.tau_ms / 1000

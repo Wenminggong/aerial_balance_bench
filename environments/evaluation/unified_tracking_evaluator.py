@@ -125,6 +125,7 @@ class UnifiedTrackingEvaluator:
         time_outs: torch.Tensor,
         episode_length_buf: torch.Tensor,
         trajectory_type_id: torch.Tensor,
+        invalid_sample: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Update per-step statistics and aggregate completed episodes by type."""
         type_id = torch.as_tensor(trajectory_type_id, dtype=torch.long, device=self.device)
@@ -143,14 +144,18 @@ class UnifiedTrackingEvaluator:
         error = torch.abs(state["pb"] - state["pg"])
         if error.shape != (self.num_envs,):
             raise ValueError(f"state errors must have shape ({self.num_envs},).")
+        if invalid_sample is not None:
+            error = error.masked_fill(invalid_sample, 0.0)
         self.episode_abs_error_sum += error
         self.episode_squared_error_sum += error.square()
         self.episode_max_abs_error = torch.maximum(self.episode_max_abs_error, error)
-        self.episode_samples += 1.0
+        self.episode_samples += 1.0 if invalid_sample is None else (~invalid_sample).float()
 
-        self._update_constant_episode_metrics(error, episode_length_buf)
+        self._update_constant_episode_metrics(error, episode_length_buf, invalid_sample)
 
         done = terminated | time_outs
+        if invalid_sample is not None:
+            done &= self.episode_samples > 0
         if torch.any(done):
             sample_count = torch.clamp(self.episode_samples[done], min=1.0)
             episode_mae = self.episode_abs_error_sum[done] / sample_count
@@ -252,10 +257,18 @@ class UnifiedTrackingEvaluator:
         )
         return metrics
 
-    def _update_constant_episode_metrics(self, error: torch.Tensor, episode_length_buf: torch.Tensor):
+    def _update_constant_episode_metrics(self, error: torch.Tensor, episode_length_buf: torch.Tensor,
+                                         invalid_sample: torch.Tensor | None = None):
         in_target_zone = error <= self.cfg.target_zone
         current_time = episode_length_buf.to(dtype=torch.float32) * self.step_dt
-        self._record_steady_state_error(error)
+        if invalid_sample is None:
+            self._record_steady_state_error(error)
+        else:
+            valid = ~invalid_sample
+            in_target_zone &= valid
+            self.steady_state_error_buffer[self.env_indices[valid], self.steady_state_error_index[valid]] = error[valid]
+            self.steady_state_error_index[valid] = (self.steady_state_error_index[valid] + 1) % self.steady_state_window_steps
+            self.steady_state_error_count[valid] = (self.steady_state_error_count[valid] + 1).clamp(max=self.steady_state_window_steps)
 
         first_entry = in_target_zone & (self.climbing_time >= self.timeout_value)
         self.climbing_time[first_entry] = current_time[first_entry]

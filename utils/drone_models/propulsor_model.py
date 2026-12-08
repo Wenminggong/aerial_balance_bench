@@ -7,8 +7,17 @@
 @Desc    :   Implementation of the ideal propulsor model of single rotor.
 '''
 
+import math
+
 import torch
 import torch.nn as nn
+
+
+def rotor_filter_fraction(step_dt: float, reference_dt: float) -> float:
+    """Preserve the calibrated 0.43 throttle response over a fixed duration."""
+    if not all(dt is not None and math.isfinite(dt) and dt > 0 for dt in (step_dt, reference_dt)):
+        raise ValueError("Rotor filter time steps must be finite and positive")
+    return -math.expm1(math.log1p(-0.43) * step_dt / reference_dt)
 
 
 class PropulsorModel(nn.Module):
@@ -23,7 +32,8 @@ class PropulsorModel(nn.Module):
     input: expected_throttle
     output: thrust, moment, rotation_velocity
     '''
-    def __init__(self, rotor_config, n_envs, noise_scale=0.0, random_propulsor_tau=False):
+    def __init__(self, rotor_config, n_envs, noise_scale=0.0, random_propulsor_tau=False,
+                 filter_fraction=0.43):
         super().__init__()
         force_constants = torch.as_tensor(rotor_config["force_constants"])
         moment_constants = torch.as_tensor(rotor_config["moment_constants"])
@@ -36,8 +46,9 @@ class PropulsorModel(nn.Module):
         self.max_thrusts = nn.Parameter(self.max_rot_vels.square() * force_constants)
         self.max_moments = nn.Parameter(self.max_rot_vels.square() * moment_constants)
         self.directions = nn.Parameter(torch.as_tensor(rotor_config["directions"]).float())
-        # self.tau = nn.Parameter(0.43 * torch.ones(self.num_rotors)) # how to get tau?
-        self.tau = nn.Parameter(0.43 * torch.ones(self.n_envs, self.num_rotors)) # [n_envs, 4]
+        if not 0 < filter_fraction <= 1:
+            raise ValueError("Expected rotor filter fraction in (0, 1]")
+        self.tau = nn.Parameter(filter_fraction * torch.ones(self.n_envs, self.num_rotors))
         self.init_throttles = nn.Parameter(torch.zeros(self.n_envs, self.num_rotors)) # initialize throttle as 0
         self.reset()
         self.requires_grad_(requires_grad=False)

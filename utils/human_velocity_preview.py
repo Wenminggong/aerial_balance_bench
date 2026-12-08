@@ -42,6 +42,21 @@ def knot_interpolation(knots, last_step):
     return left, right, (leads - knots[left]) / (knots[right] - knots[left])
 
 
+def hand_velocity_step_limit(max_acceleration, step_dt):
+    if not math.isfinite(max_acceleration) or max_acceleration < 0:
+        raise ValueError("Hand acceleration limit must be finite and nonnegative (m/s²)")
+    return max_acceleration * step_dt
+
+
+def acceleration_limited_samples(measurement, future_targets, max_change, xp):
+    """Follow dense raw velocity targets from the current control boundary."""
+    velocity = measurement
+    yield velocity
+    for target in future_targets:
+        velocity = velocity + xp.clip(target - velocity, -max_change, max_change)
+        yield velocity
+
+
 def replay_frozen(method, measurement, state, model, last_step):
     """Yield each lead for a single frame or a time-major batch of recorded frames."""
     if model is None or model["method"] != method or not 0 <= last_step <= model["max_lead_steps"]:
@@ -60,8 +75,17 @@ def replay_frozen(method, measurement, state, model, last_step):
         left, right, fraction = knot_interpolation(knots, last_step)
         if state.shape[-1] < right[-1]:
             raise ValueError("Missing cooperative preview knots")
-        # Only nonzero-knot velocity increments were saved. Lead zero is measured.
-        for a, b, f in zip(left, right, fraction):
-            lo = state[..., a - 1] if a else 0.0
-            hi = state[..., b - 1]
-            yield (v + (1 - f) * lo + f * hi).astype(np.float32)
+        def raw_targets(start):
+            for a, b, f in zip(left[start:], right[start:], fraction[start:]):
+                lo = state[..., a - 1] if a else 0.0
+                hi = state[..., b - 1]
+                yield v + (1 - f) * lo + f * hi
+
+        # Historical recordings contain the original, unconstrained model spec.
+        if "max_acceleration_m_s2" in model["spec"]:
+            change = hand_velocity_step_limit(model["spec"]["max_acceleration_m_s2"], model["step_dt"])
+            samples = acceleration_limited_samples(v, raw_targets(1), change, np)
+        else:
+            samples = raw_targets(0)
+        for prediction in samples:
+            yield prediction.astype(np.float32)

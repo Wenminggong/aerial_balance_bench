@@ -12,6 +12,8 @@ from .base_policy import ObservationIndex as O
 try:
     from ..utils.human_velocity_preview import (
         FROZEN_METHODS,
+        acceleration_limited_samples,
+        hand_velocity_step_limit,
         load_frozen_model,
         knot_interpolation,
         ou_samples,
@@ -19,6 +21,8 @@ try:
 except ImportError:
     from utils.human_velocity_preview import (
         FROZEN_METHODS,
+        acceleration_limited_samples,
+        hand_velocity_step_limit,
         load_frozen_model,
         knot_interpolation,
         ou_samples,
@@ -29,7 +33,8 @@ class FrozenHumanPredictor(torch.nn.Module):
     """Consume one control-boundary observation per act; reset only requested rows."""
 
     def __init__(
-        self, method: str, num_envs: int, device: torch.device | str, step_dt: float, last_step: int
+        self, method: str, num_envs: int, device: torch.device | str, step_dt: float, last_step: int,
+        *, human_vel_max_acc: float | None = None,
     ):
         super().__init__()
         self.model = load_frozen_model(method)
@@ -47,6 +52,9 @@ class FrozenHumanPredictor(torch.nn.Module):
         if method == "ou_recenter":
             width = 2
         else:
+            if human_vel_max_acc is not None:
+                self.spec["max_acceleration_m_s2"] = float(human_vel_max_acc)
+            self.max_change = hand_velocity_step_limit(self.spec["max_acceleration_m_s2"], self.dt)
             knots = np.asarray(self.spec["knots"])
             left, right, fraction = knot_interpolation(knots, last_step)
             width = int(right[-1])
@@ -117,12 +125,12 @@ class FrozenHumanPredictor(torch.nn.Module):
     def preview(self) -> torch.Tensor:
         if self.model["method"] == "ou_recenter":
             samples = ou_samples(self.v, self.q, self.compact[:, 1], self.model, self.last_step, torch)
-            result = torch.stack(tuple(samples), dim=1)
         else:
             increments = torch.cat((torch.zeros_like(self.v[:, None]), self.compact), dim=1)
-            result = self.v[:, None] + torch.lerp(
+            targets = self.v[:, None] + torch.lerp(
                 increments.index_select(1, self.left),
                 increments.index_select(1, self.right),
                 self.fraction,
             )
-        return result.to(torch.float32)
+            samples = acceleration_limited_samples(self.v, targets[:, 1:].unbind(1), self.max_change, torch)
+        return torch.stack(tuple(samples), dim=1).to(torch.float32)

@@ -13,6 +13,7 @@ models:
   cooperative_feedback_history:
     kind: feedback
     variant: history
+    max_acceleration_m_s2: 0.5  # Standalone default; unified runner uses robustness.human_vel_max_acc.
     regularization: 0.001
     mean: [0.0013974258374008933, -0.0018447276405202967, 0.00011782507220386214, -0.00017639012738638867, 5.112109243037428e-06,
       0.00011189518984016012, 0.005909802175961129, -7.010855925828535e-07, -3.074546323882208e-05, 5.048059717043827e-07, -8.219909968197486e-07,

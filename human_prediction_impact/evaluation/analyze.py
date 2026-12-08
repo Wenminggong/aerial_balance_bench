@@ -6,7 +6,15 @@ from pathlib import Path
 
 import numpy as np
 
-from ..storage import FROZEN_METHODS, replay_frozen, FIELDS, PREDICTED_FIELDS, load_raw, reconstruct_preview, sine_preview_parameters, write_json
+from ..storage import FROZEN_METHODS, replay_frozen, FIELDS, PHYSICS_FAILURE, PREDICTED_FIELDS, load_raw, reconstruct_preview, sine_preview_parameters, write_json
+
+
+def valid_observed_lengths(raw: dict) -> np.ndarray:
+    lengths = raw["lengths"]
+    if "termination_reason" not in raw:
+        return lengths
+    reason = raw["termination_reason"][lengths-1, np.arange(len(lengths))]
+    return lengths - ((reason & PHYSICS_FAILURE) != 0)
 
 
 def error_metrics(prediction, truth, mask) -> dict:
@@ -30,31 +38,36 @@ def episode_metrics(raw: dict) -> dict:
     max_steps = raw["metadata"]["max_steps"]
     dt = raw["metadata"]["dt"]
     survived = raw["truncated"][lengths-1, env] & ~raw["terminated"][lengths-1, env]
-    squared = np.where(valid, error**2, 0).sum(axis=0)
+    observed_lengths = valid_observed_lengths(raw)
+    observed = k < observed_lengths
+    denominator = np.where(observed_lengths > 0, observed_lengths, np.nan)
+    squared = np.where(observed, error**2, 0).sum(axis=0)
     action = raw["actions"][..., 0].astype(np.float64)
     maintenance = valid & ((k+1)*dt >= 5) & survived[None, :]
     m_count = maintenance.sum(axis=0)
     post_vrz = np.concatenate([raw["observations"][1:, :, 7], np.zeros((1, n), np.float32)])
     post_vrz[lengths-1, env] = raw["terminal_observations"][:, 7]
     result = {
-        "mae": np.where(valid, error, 0).sum(axis=0)/lengths,
-        "rmse": np.sqrt(squared/lengths),
-        "max_error": np.where(valid, error, 0).max(axis=0),
+        "mae": np.where(observed, error, 0).sum(axis=0)/denominator,
+        "rmse": np.sqrt(squared/denominator),
+        "max_error": np.where(observed_lengths > 0, np.where(observed, error, 0).max(axis=0), np.nan),
         "survival": survived.astype(float),
-        "failure_penalized_rmse": np.sqrt((squared + (max_steps-lengths)*.5**2)/max_steps),
-        "target_zone_fraction": ((error <= .01) & valid).sum(axis=0)/max_steps,
+        "failure_penalized_rmse": np.sqrt((squared + (max_steps-observed_lengths)*.5**2)/max_steps),
+        "target_zone_fraction": ((error <= .01) & observed).sum(axis=0)/max_steps,
         "maintenance_rmse": np.where(m_count > 0, np.sqrt(np.where(maintenance, error**2, 0).sum(axis=0)
                                                          / np.maximum(m_count, 1)), np.nan),
         "action_rms": np.sqrt(np.where(valid, action**2, 0).sum(axis=0)/lengths),
         "action_saturation": ((np.abs(action) >= raw["metadata"]["action_limit"]-1e-7) & valid).sum(axis=0)/lengths,
         "solver_failure": ((raw["solver_status"] != 0) & valid).sum(axis=0)/lengths,
         "solver_fallback": (raw["solver_fallback"] & valid).sum(axis=0)/lengths,
-        "human_tracking_rmse": np.sqrt(np.where(valid, (raw["human_vel_z"]-raw["human_target_vel_z"])**2, 0).sum(axis=0)/lengths),
-        "human_max_displacement": np.where(valid, np.abs(raw["human_pos_z"]-raw["initial"]["human_pos_z"]), 0).max(axis=0),
-        "human_max_abs_velocity": np.where(valid, np.abs(raw["human_vel_z"]), 0).max(axis=0),
-        "human_max_abs_acceleration": np.where(valid, np.abs(raw["human_acc_z"]), 0).max(axis=0),
-        "drone_response_tracking_rmse": np.sqrt(np.where(valid, (post_vrz-raw["velocity_response_target_z"])**2, 0).sum(axis=0)/lengths),
+        "human_tracking_rmse": np.sqrt(np.where(observed, (raw["human_vel_z"]-raw["human_target_vel_z"])**2, 0).sum(axis=0)/denominator),
+        "human_max_displacement": np.where(observed, np.abs(raw["human_pos_z"]-raw["initial"]["human_pos_z"]), 0).max(axis=0),
+        "human_max_abs_velocity": np.where(observed, np.abs(raw["human_vel_z"]), 0).max(axis=0),
+        "human_max_abs_acceleration": np.where(observed, np.abs(raw["human_acc_z"]), 0).max(axis=0),
+        "drone_response_tracking_rmse": np.sqrt(np.where(observed, (post_vrz-raw["velocity_response_target_z"])**2, 0).sum(axis=0)/denominator),
     }
+    for key in ("human_max_displacement", "human_max_abs_velocity", "human_max_abs_acceleration"):
+        result[key][observed_lengths == 0] = np.nan
     for key in ("arj_fallback", "arj_covariance_repaired"):
         if key in raw:
             result[key] = (raw[key] & valid).sum(axis=0)/lengths
@@ -68,6 +81,7 @@ def episode_metrics(raw: dict) -> dict:
 def forecasts(raw: dict) -> dict:
     meta, initial, lengths = raw["metadata"], raw["initial"], raw["lengths"]
     steps, n = raw["actual_human_velocity_pre"].shape
+    observed_lengths = valid_observed_lengths(raw)
     env = np.arange(n)
     # Explicit final boundary preserves pairs landing on the last physical step.
     actual = np.concatenate([raw["actual_human_velocity_pre"], np.zeros((1, n), np.float32)])
@@ -92,7 +106,7 @@ def forecasts(raw: dict) -> dict:
             continue
         count = min(steps, steps + 1 - lead)
         k = np.arange(count)[:, None]
-        mask = (k < lengths) & (k + lead <= lengths)
+        mask = (k < lengths) & (k + lead <= observed_lengths)
         if frozen is not None:
             prediction = next(frozen)[:count]
         else:
@@ -108,7 +122,7 @@ def forecasts(raw: dict) -> dict:
     if d > 0:
         count = max(0, min(steps, steps+1-d))
         k = np.arange(count)[:, None]
-        mask = (k < lengths) & (k+d <= lengths)
+        mask = (k < lengths) & (k+d <= observed_lengths)
         result["delay_state"] = {name: error_metrics(raw["predicted_"+name][:count], state[d:d+count, :, FIELDS.index(name)], mask)
                                  for name in PREDICTED_FIELDS}
     result["offsets_s"] = meta["offsets"]
@@ -118,7 +132,12 @@ def forecasts(raw: dict) -> dict:
 
 
 def analyze_run(directory: Path) -> dict:
+    failure = directory / "failure.json"
+    if failure.is_file():
+        raise RuntimeError(f"{json.loads(failure.read_text())['error']}; see {failure}")
     if not (directory / "rollout.h5").exists():
+        if (directory / "rollout.partial.h5").exists() or not (directory / "rollout.npz").is_file():
+            raise RuntimeError(f"Incomplete rollout; see {directory / 'console.log'}")
         # Keep historical field names and established analysis behavior intact.
         from scripts.analyze_human_motion_rollouts import analyze_run as analyze_legacy
         return analyze_legacy(directory)
@@ -135,9 +154,13 @@ def analyze_run(directory: Path) -> dict:
     summary = {k: float(v[np.isfinite(v)].mean()) if np.isfinite(v).any() else None for k, v in metrics.items()}
     if raw["metadata"].get("protocol", {}).get("human_behavior", "sine") != "sine":
         velocity = raw["human_vel_z"]
-        valid = np.arange(len(velocity))[:, None] < raw["lengths"]
+        valid = np.arange(len(velocity))[:, None] < valid_observed_lengths(raw)
         speed = np.abs(velocity[valid])
-        summary.update(hand_speed_p95=float(np.percentile(speed, 95)), hand_speed_max=float(speed.max()))
+        summary.update(hand_speed_p95=float(np.percentile(speed, 95)) if speed.size else None,
+                       hand_speed_max=float(speed.max()) if speed.size else None)
+    if "physics_failure_count" in runtime:
+        summary["physics_failure_events"] = runtime["physics_failure_count"]
+        summary["physics_failed_first_episodes"] = int((valid_observed_lengths(raw) < raw["lengths"]).sum())
     control = raw["policy_wall_s"].max(axis=1)  # batch time repeated only on active envs
     env_time = raw["env_wall_s"].max(axis=1)
     summary.update(episodes=len(raw["lengths"]), control_batch_mean_s=float(control.mean()),

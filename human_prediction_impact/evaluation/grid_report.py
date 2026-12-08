@@ -8,7 +8,7 @@ import numpy as np
 from ..protocol import Condition, conditions, study_methods
 from ..storage import verify_pairing
 from .analyze import bootstrap_mean
-from .report import csv_rows, human_motion_section
+from .report import csv_rows, human_motion_section, physics_failure_section
 
 # Scale fractions to percentages before taking differences (percentage points).
 METRICS = {
@@ -164,5 +164,5 @@ def render_grid_report(study: Path, manifest: dict, cfg: dict, rows: list, group
         text.append(f"- {METRICS[r['metric']][1]}：{result}。")
     text.extend(["", f"[交互量与配对核验](tables/interaction_contrasts.csv)。结果适用于本次 {mode} 人行为、"
                  f"seed={cfg['seed']} 和所测正延时、正响应时间范围。"])
-    text += human_motion_section(cfg, rows, forecast_rows)
+    text += physics_failure_section(rows) + human_motion_section(cfg, rows, forecast_rows)
     (study / "report.md").write_text("\n".join(text)+"\n")

@@ -20,6 +20,8 @@ FIELDS = ("pb", "vb", "ab", "theta", "omega", "alpha", "drz", "vrz", "arz", "pg"
 HUMAN_FIELDS = ("human_pos_z", "human_vel_z", "human_acc_z", "human_target_vel_z")
 COMMAND_FIELDS = ("command_z", "executed_command_z", "velocity_response_input_z", "velocity_response_target_z")
 PREDICTED_FIELDS = ("pb", "vb", "theta", "omega", "vrz")
+PHYSICS_FAILURE = 32
+POST_FIELDS = frozenset(("step_pb", "rewards", *HUMAN_FIELDS, *COMMAND_FIELDS))
 REQUIRED_ARTIFACTS = {"rollout.h5", "summary.json", "episode_metrics.npz", "forecast.json", "resolved_run.yaml"}
 PLANT_PAIR_FIELDS = ("delay_step", "velocity_response_tau_s", "velocity_response_gain", "velocity_response_bias", "pg")
 PAIR_FIELDS = ("human_sine_velocity_amplitude", "human_sine_period_s", "human_sine_phase_rad", *PLANT_PAIR_FIELDS)
@@ -74,7 +76,7 @@ class SpaceBudget:
 
 def complete_artifacts(path: Path, identity: str) -> bool:
     marker = path / "complete.json"
-    if not marker.exists():
+    if not marker.exists() or (path / "failure.json").exists():
         return False
     try:
         data = json.loads(marker.read_text())
@@ -86,7 +88,10 @@ def complete_artifacts(path: Path, identity: str) -> bool:
 
 
 def mark_complete(path: Path, identity: str) -> None:
+    if (path / "failure.json").exists():
+        raise ValueError(f"Failed rollout: {path / 'failure.json'}")
     files = {p.name: sha256(p) for p in sorted(path.iterdir()) if p.is_file() and p.name != "complete.json"}
+    files.update({str(p.relative_to(path)): sha256(p) for p in sorted((path / "physics_failures").glob("*.json"))})
     for required in REQUIRED_ARTIFACTS:
         if required not in files:
             raise ValueError(f"Cannot complete run without {required}")
@@ -196,16 +201,23 @@ class CompactWriter:
             raise ValueError("All first episodes have already ended")
         term, trunc = values["terminated"], values["truncated"]
         ended = self.active & (term | trunc)
+        fault = (values.get("termination_reason", np.zeros_like(term, dtype=np.uint8)) & PHYSICS_FAILURE) != 0
+        if np.any(self.active & fault & (~term | trunc)):
+            raise ValueError("A physics failure must terminate its episode")
+        valid_post = self.active & ~fault
         if terminal_observation.shape != (self.n, 11):
             raise ValueError("Missing pre-autoreset observation")
-        if not np.isfinite(terminal_observation[self.active]).all():
+        if not np.isfinite(terminal_observation[valid_post]).all():
             raise ValueError("Non-finite transition observation")
         for key, v in values.items():
             v = np.array(v, copy=True)
             if v.shape[0] != self.n:
                 raise ValueError(f"Invalid environment axis for {key}")
-            if np.issubdtype(v.dtype, np.floating) and not np.isfinite(v[self.active]).all():
+            checked = valid_post if key in POST_FIELDS else self.active
+            if np.issubdtype(v.dtype, np.floating) and not np.isfinite(v[checked]).all():
                 raise ValueError(f"Non-finite raw data: {key}")
+            if key in POST_FIELDS:
+                v[fault] = np.nan
             v[~self.active] = 0
             self.buffer.setdefault(key, []).append(v)
         diagnostics = diagnostics or {}
@@ -222,6 +234,7 @@ class CompactWriter:
                                    "diagnostics": {k: v[i].copy() for k, v in diagnostics.items()}})
             self.snapshot_counts[i] += 1
         self.terminal[ended] = terminal_observation[ended]
+        self.terminal[ended & fault] = np.nan
         self.lengths += self.active
         self.active[ended] = False
         self.pending += 1

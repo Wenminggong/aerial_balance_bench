@@ -12,9 +12,11 @@ from omni.isaac.lab.utils import configclass
 
 try:
     from ...utils.drone_models import PropulsorModel, VelocityController
+    from ...utils.drone_models.propulsor_model import rotor_filter_fraction
     from ...utils.paths import resource_path
 except ImportError:  # Allows importing this module as top-level ``environments``.
     from utils.drone_models import PropulsorModel, VelocityController
+    from utils.drone_models.propulsor_model import rotor_filter_fraction
     from utils.paths import resource_path
 
 
@@ -34,6 +36,7 @@ class VelocityInterfaceCfg:
     init_single_propeller_torque_min: tuple[float, float, float, float] = (-0.0283, 0.0281, -0.0283, 0.0281)
     init_single_propeller_torque_max: tuple[float, float, float, float] = (-0.0281, 0.0283, -0.0281, 0.0283)
     propulsor_throttle_noise_scale: float = 0.0
+    propulsor_reference_dt_s: float | None = None
 
 
 class VelocityInterface:
@@ -46,6 +49,7 @@ class VelocityInterface:
         device: str | torch.device,
         step_dt: float,
         gravity: Sequence[float],
+        physics_dt: float | None = None,
     ):
         self.cfg = cfg
         self.num_envs = num_envs
@@ -70,6 +74,8 @@ class VelocityInterface:
             num_envs,
             noise_scale=cfg.propulsor_throttle_noise_scale,
             random_propulsor_tau=False,
+            filter_fraction=(0.43 if cfg.propulsor_reference_dt_s is None else
+                             rotor_filter_fraction(physics_dt, cfg.propulsor_reference_dt_s)),
         ).to(device=self.device)
         self.velocity_controller = VelocityController(
             g=torch.as_tensor(gravity, dtype=torch.float32).abs(),
@@ -144,6 +150,9 @@ class VelocityInterface:
             self.executed_velocity,
         )
         forces, torques = self._forces_and_torques_from_throttle(throttle_cmds)
+        monitor = getattr(env, "physics_monitor", None)
+        if monitor is not None:
+            monitor.record_actuation(throttle_cmds, forces, torques)
         env.drone_rope_plank.set_external_force_and_torque(forces, torques, body_ids=env.drone_body_ids)
 
     def get_command_state(self) -> dict[str, torch.Tensor]:

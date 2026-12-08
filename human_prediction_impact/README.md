@@ -10,9 +10,9 @@
 
 ```bash
 bash human_prediction_impact/run_all.sh --human-behavior random-walk
-bash human_prediction_impact/run_all.sh --human-behavior cooperative
+bash human_prediction_impact/run_all.sh --human-behavior cooperative --passive-joint-armature 0.0001
 bash human_prediction_impact/run_delay_tau_grid.sh --human-behavior random-walk
-bash human_prediction_impact/run_delay_tau_grid.sh --human-behavior cooperative
+bash human_prediction_impact/run_delay_tau_grid.sh --human-behavior cooperative --passive-joint-armature 0.0001
 ```
 
 如需单独复现标准六维 ARJ 对照，可在上述任一命令末尾添加
@@ -36,7 +36,9 @@ bash human_prediction_impact/run_all.sh --human-behavior random-walk --calibrate
 
 两种专用预测器直接使用离线验证选出的冻结参数，在每个动作前读取实测手速。手部相对位移由本 episode 的手速梯形积分得到。OU 预测器估计潜在漂移，再逐步施加均值回归与位置回中。协作回归读取球位置误差、球速、梁角和角速度、无人机实测速度及最近 18 步历史，各预测节点之间做线性插值。两者使用完整预览，第 0 步等于当前实测手速。60 Hz 下支持最大 `D + N = 60` 步，延时补偿使用前 D 步，NMPC 从第 D 步使用到终端。局部 reset 清除对应环境的历史。[冻结模型](../baselines/configs/frozen_human_velocity.yaml)
 
-新建非正弦 study 的协议会写入 `prediction_method`。显式续跑历史 study 时沿用其已保存的方法清单。需要评估新模型时，直接使用上面的行为命令创建新 study。每个新预测器的 HDF5 保存模型参数、时间偏移和 `data/frozen_preview_state`。OU 记录相对位移与漂移，协作回归记录本次 horizon 所需节点的手速增量，可重建当时发给控制器的全部预览。
+协作预测器先将回归节点插值到每个控制步，再从当前实测手速出发，逐步向原预测速度靠近。相邻两步的预测速度变化量上限等于 `robustness.human_vel_max_acc × step_dt`。当前协议为 0.5 m/s²、60 Hz，每步最多变化 0.00833 m/s。递推覆盖整个延时和 NMPC 时域，在第 D 步连续。两条 cooperative 命令均给三个对照方法使用相同的被动关节惯量 0.0001 kg·m²。
+
+新建非正弦 study 的协议会写入 `prediction_method`。评估新版预测器时直接运行上面的命令，新 study 按代码与协议指纹创建。每个新预测器的 HDF5 保存模型参数、时间偏移和 `data/frozen_preview_state`。OU 记录相对位移与漂移，协作回归记录原始节点增量和实际采用的加速度上限（`frozen_velocity_model.spec.max_acceleration_m_s2`）。读取器用记录中的上限重建预览；缺少该字段的历史日志按原回归重建。
 
 ```bash
 # STUDY_DIR 指向前一次输出的同一设计的目录。续跑自动识别保存的人行为。
@@ -173,6 +175,20 @@ tables/                 figures/        report.md
 
 配置、配对、重建、产物完整性或非超时进程错误会停止调度并更新 manifest/report；控制任务正常失败和 solver fallback 作为数据记录。`console.log` 每 120 步报告首个 episode 进度。默认另启用下面的实际进度监控。
 
+### 关节系统数值稳定性
+
+HPI 每个物理子步在读回 PhysX 后检查关节位置、速度、无人机刚体状态和球状态。默认 `--physics-failure-mode raise`，首次出现 NaN 或 Inf 时在 attempt 中写入 `failure.json`。其中包含从 1 开始的控制步和物理子步、从 0 开始的环境编号、关节名、异常分量、前一子步状态、近期命令，以及进入该子步积分的油门、机体系推力和力矩。主进程也检查此文件，因此 Isaac 关闭时即使返回 0，仍会报告物理故障并保留部分轨迹。
+
+在 cooperative 实验中可以显式为绳链被动转动关节设置等效惯量，单位 kg·m²。其值加入关节空间惯量，会改变被控对象。示例命令使用 180 Hz 物理积分、60 Hz 控制及严格故障检测。
+
+```bash
+bash human_prediction_impact/run_all.sh --human-behavior cooperative --passive-joint-armature 0.0001
+```
+
+网格入口接受相同选项。比较各方法时统一设置该值，使用新 study 进行配对。省略参数时沿用资产的关节惯量。各 attempt 的 `resolved_run.yaml` 记录 PhysX 实际读回的关节名、惯量范围、积分步长及旋翼滤波系数。`--physics-hz 360` 用于缩小积分步长的对照，在 60 Hz 控制周期内执行 6 个子步，按 180 Hz 时的滤波极点换算旋翼响应。
+
+如需保留发生故障的环境并继续评估其他样本，可以显式使用 `--physics-failure-mode isolate`。故障环境结束本 episode 并复位。首个 episode 的原始记录以 `termination_reason=32` 结束，保留该步动作和动作前观测，末端无效物理量以 NaN 表示。故障步起按 0.5 m 计算失败惩罚，实测误差和预测配对仅使用有效观测。复位后状态仍异常会停止整次运行。每个故障子步的现场保存在 `physics_failures/`，`summary.json` 分别统计首个 episode 中的故障数和全批运行期间发生故障的环境步数。
+
 ### 实际进度监控与重试
 
 父进程检查每个 attempt 的 `progress.json`。工作进程只在启动阶段推进或一个完整控制步执行完毕后更新它；步数更新最多每秒写一次，阶段变更立即写入。没有后台心跳线程，重复日志、CPU/GPU 占用、同一步的重复上报均不算有效进度。普通 runner 未设置 `HPI_PROGRESS_PATH` 时不上报。
@@ -227,7 +243,7 @@ HDF5 `data/<field>` 为 `(steps,num_envs,...)`，gzip level 4 + byte shuffle 无
 |predicted_pb/vb/theta/omega/vrz|仅 D>0 保存，动作前的延时末端预测|
 |arj_state|动作前 UKF 的 v/a/j，float64|
 |solver_status、solver_fallback、arj_fallback、arj_covariance_repaired|逐步事件，可恢复全部事件索引|
-|termination_reason|位掩码：1 梁角、2 球越界、4 跟踪误差、8 超时、16 其他终止；可同时存在|
+|termination_reason|位掩码：1 梁角、2 球越界、4 跟踪误差、8 超时、16 其他终止。32 单独表示关节或刚体的物理数值故障|
 |policy_wall_s、env_wall_s|同步 CUDA 后测得的整批 wall time，重复在仍有效的环境列中；不是单环境耗时|
 
 `metadata` 属性记录完整配置、偏移、dt、物理频率、重建版本和容差。`initial/` 保存每环境参数。ARJ 预览用 v/a/j、λ 和偏移重建（fallback 后状态同样保存）；Oracle 用 A/T/φ、物理步计数 `k*decimation` 和偏移重建。CPU 重建与执行值在预检每步、正式运行每 120 步检查，rtol=atol=1e-6；不承诺不同硬件逐比特相同。命令/测量比较可包含最后一个物理边界，但不会跨 reset。

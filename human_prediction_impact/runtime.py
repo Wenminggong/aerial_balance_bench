@@ -10,9 +10,10 @@ import time
 import numpy as np
 import torch
 
-from .storage import (COMMAND_FIELDS, HUMAN_FIELDS, OU_FIELD, PREDICTED_FIELDS, CompactWriter, SpaceBudget,
+from .storage import (COMMAND_FIELDS, HUMAN_FIELDS, OU_FIELD, PHYSICS_FAILURE, PREDICTED_FIELDS, CompactWriter, SpaceBudget,
                       pairing_fields, reconstruct_preview, sine_preview_parameters, write_json)
 from .execution_progress import report_progress as _hpi_progress
+from .physics_monitor import PhysicsMonitor
 
 
 def array(tensor):
@@ -69,7 +70,8 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
     metadata = {"protocol": protocol, "task": task, "method": policy.human_motion_method,
                 "dt": float(base.step_dt), "physics_dt": float(base.physics_dt),
                 "decimation": int(base.cfg.decimation), "offsets": offsets.tolist(),
-                "lambda_j": arj_cfg["lambda_j"], "preview_formula_version": 1,
+                "lambda_j": arj_cfg["lambda_j"],
+                "preview_formula_version": 2 if policy.human_motion_method == "cooperative_feedback_history" else 1,
                 "preview_rtol": 1e-6, "preview_atol": 1e-6,
                 "max_steps": int(base.max_episode_length),
                 "action_limit": float(base.cfg.velocity_interface.max_acc * base.step_dt),
@@ -78,6 +80,8 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
                 "resolved_policy": resolved}
     if mode != "sine":
         metadata.update(ou_seed=seed ^ 0x485049, ou_stream_version=protocol["ou_stream_version"])
+    if protocol.get("physics_failure_mode") == "isolate":
+        metadata["termination_reason_bits"]["physics_numerical_failure"] = PHYSICS_FAILURE
     sine_params = sine_preview_parameters(metadata["method"], initial)
     study = Path(options["study"])
     budget_cfg = json.loads((study / "budget.json").read_text())
@@ -93,12 +97,15 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
     preview_max_error = 0.0
     completed = False
     previous_generator = base.robustness.human_ou_generator if mode != "sine" else None
+    monitor = PhysicsMonitor(output, protocol.get("physics_failure_mode", "raise"))
+    base.physics_monitor = monitor
     try:
         if mode != "sine":
             # A whole batch per control interval, independent of other rows' resets.
             base.robustness.human_ou_generator = torch.Generator(device=base.device).manual_seed(metadata["ou_seed"])
         _hpi_progress("rollout", step=0)
         for step in range(base.max_episode_length):
+            monitor.begin_step(step + 1)
             old_active = writer.active.copy()
             # Current real measurement is logged even for reactive, whose policy
             # deliberately receives no human-motion input.
@@ -156,6 +163,9 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
                         > base.cfg.unified_tracking_task.max_error_for_failure).astype(np.uint8) * 4)
             reason |= row["truncated"].astype(np.uint8) * 8
             reason |= (((reason & 7) == 0) & row["terminated"]).astype(np.uint8) * 16
+            invalid_sample = post.get("physics_numerical_failure")
+            if invalid_sample is not None:
+                reason[array(invalid_sample)] = PHYSICS_FAILURE
             row["termination_reason"] = reason
             for key in (*HUMAN_FIELDS, *COMMAND_FIELDS):
                 row[key] = array(post[key])
@@ -165,7 +175,7 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
             collector.update({"pb": post["transition_observation"][:, 0], "pg": post["transition_observation"][:, 9]},
                              terminated & active_tensor, truncated & active_tensor,
                              torch.full((base.num_envs,), step + 1, device=base.device, dtype=torch.long),
-                             trajectory_type_id)
+                             trajectory_type_id, **({"invalid_sample": invalid_sample} if invalid_sample is not None else {}))
             done = (row["terminated"] | row["truncated"]) & old_active
             ids = torch.as_tensor(np.flatnonzero(done), device=base.device)
             if len(ids):
@@ -178,8 +188,11 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
                         "climbing_time": collector.climbing_time[ids],
                         "success": (collector.convergence_time[ids] < base.cfg.episode_length_s).float()}
                 for k, v in vals.items():
+                    if k in ("mae", "rmse", "max_error", "steady_state_error"):
+                        v = v.masked_fill(sample_count == 0, torch.nan)
                     episode_metrics[k][done] = array(v)
             writer.append(row, terminal_obs, diagnostics)
+            monitor.recent_commands.append({k: row[k] for k in COMMAND_FIELDS})
             all_done = (terminated | truncated).nonzero(as_tuple=False).squeeze(-1)
             if all_done.numel():
                 policy.reset(all_done)
@@ -204,9 +217,11 @@ def run_compact(env, policy, seed: int, output: Path, options: dict, extras_fact
                 pass  # retain committed HDF5 chunks; preserve original exception
         raise
     finally:
+        base.physics_monitor = None
         if mode != "sine":
             base.robustness.human_ou_generator = previous_generator
     np.savez_compressed(output / "benchmark_episodes.npz", **episode_metrics)
     write_json(output / "runtime.json", {"rollout_wall_s": time.perf_counter()-wall_started,
                                         "logging_wall_s": log_times, "preview_max_abs_error": preview_max_error,
+                                        "physics_failure_count": monitor.event_count,
                                         "benchmark": {k: v.item() for k, v in collector.get_metrics().items()}})

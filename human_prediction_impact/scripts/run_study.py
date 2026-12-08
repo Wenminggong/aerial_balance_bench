@@ -487,6 +487,12 @@ def main(argv=None) -> int:
                         help="Human model (default sine; on resume, use the saved model)")
     parser.add_argument("--calibrated-arj", action="store_true",
                         help="Use the 60 Hz ARJ calibration for this composite human in a separate study")
+    parser.add_argument("--physics-hz", type=int, choices=(180, 360),
+                        help="Physics substeps per second, with 60 Hz control and matched rotor lag")
+    parser.add_argument("--physics-failure-mode", choices=("raise", "isolate"),
+                        help="Stop on the first invalid physics state (default) or count individual failed episodes")
+    parser.add_argument("--passive-joint-armature", type=float,
+                        help="Additional diagonal inertia of the passive rope joints (kg m², default from USD)")
     parser.add_argument("--config", type=Path, help="Protocol YAML (on resume, defaults to the saved protocol)")
     parser.add_argument("--resume", type=Path,
                         help="Continue an existing study directory after protocol, source, and artifact checks")
@@ -508,7 +514,8 @@ def main(argv=None) -> int:
     default_config = GRID_CONFIG if args.design == GRID_DESIGN else DEFAULT_CONFIG
     config_path = args.config or (study / "protocol_resolved.yaml" if study else default_config)
     cfg = load_protocol(config_path, human_behavior=None if study else args.human_behavior,
-                        calibrated_arj=args.calibrated_arj)
+                        calibrated_arj=args.calibrated_arj, physics_hz=args.physics_hz,
+                        physics_failure_mode=args.physics_failure_mode, passive_joint_armature=args.passive_joint_armature)
     mode = cfg.get("human_behavior", "sine")
     if args.human_behavior and args.human_behavior != mode:
         raise ValueError(f"Human behavior mismatch: saved {mode}, requested {args.human_behavior}")

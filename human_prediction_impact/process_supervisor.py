@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import os
+import json
 from pathlib import Path
 import signal
 import subprocess
@@ -178,6 +179,9 @@ def run_supervised(command: list[str], env: dict, log: Path, budget: SpaceBudget
                 except subprocess.TimeoutExpired:
                     pass
             record["runner_returncode"] = child.returncode
+            failure = log.parent / "failure.json"
+            if failure.is_file():
+                raise RuntimeError(f"{json.loads(failure.read_text())['error']}; see {failure}")
             if child.returncode:
                 raise RuntimeError(f"Runner exited {child.returncode}; see {log}")
         except BaseException as exc:

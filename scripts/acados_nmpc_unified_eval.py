@@ -225,7 +225,12 @@ def _build_env_cfg(config: dict[str, Any], seed: int) -> AerialBalanceEnvCfg:
         else env_values.get("device", env_cfg.sim.device)
     )
     sim_values = config.get("sim", {})
-    _validate_known_keys(sim_values, {"dt", "decimation"}, "sim")
+    _validate_known_keys(sim_values, {"dt", "decimation", "passive_joint_armature"}, "sim")
+    if "passive_joint_armature" in sim_values:
+        armature = float(sim_values["passive_joint_armature"])
+        if not math.isfinite(armature) or armature < 0:
+            raise ValueError("passive_joint_armature must be finite and nonnegative")
+        env_cfg.robot_cfg.actuators["passive_joints"].armature = armature
     if "dt" in sim_values:
         env_cfg.sim.dt = float(sim_values["dt"])
     if "decimation" in sim_values:
@@ -542,8 +547,25 @@ def main():
             base_env.device,
             base_env.step_dt,
             raw_observation_fields=fields,
+            human_vel_max_acc=env_cfg.robustness.human_vel_max_acc,
         )
         metadata = policy.get_resolved_metadata()
+        if run_cfg.get("human_prediction_impact") is not None:
+            passive = base_env.drone_rope_plank.actuators["passive_joints"]
+            armatures = base_env.drone_rope_plank.root_physx_view.get_dof_armatures()
+            indices = passive.joint_indices
+            if isinstance(indices, torch.Tensor):
+                indices = indices.to(armatures.device)
+            applied = armatures[:, indices]
+            requested = env_data.get("sim", {}).get("passive_joint_armature")
+            if requested is not None and not torch.allclose(applied, torch.full_like(applied, requested), atol=1e-12, rtol=1e-6):
+                raise ValueError("PhysX passive joint armature differs from the requested value")
+            metadata["physics_integration"] = {
+                "physics_dt_s": base_env.physics_dt, "decimation": env_cfg.decimation,
+                "solver_type": env_cfg.sim.physx.solver_type, "passive_joints": list(passive.joint_names),
+                "passive_joint_armature_range": [float(applied.min()), float(applied.max())],
+                "rotor_filter_fraction": float(base_env.control_interface.rotor_model.tau[0, 0]),
+            }
         _hpi_progress("ready")
         save_yaml(
             {
@@ -710,6 +732,13 @@ def main():
         save_yaml(summary, output_dir / "timing_summary.yaml")
         print(f"[INFO] acados NMPC unified rollout finished: {output_dir}")
         print(f"[INFO] Summary: {summary}")
+    except Exception as exc:
+        if run_cfg.get("human_prediction_impact") is not None:
+            from aerial_balance_bench.human_prediction_impact.storage import write_json
+            failure = output_dir / "failure.json"
+            if not failure.exists():
+                write_json(failure, {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()})
+        raise
     finally:
         _hpi_progress("shutdown")
         if policy is not None:

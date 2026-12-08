@@ -64,6 +64,15 @@ def test_normal_exit_and_cooldown(invoke, tmp_path):
     assert (tmp_path / "console.log").read_text().strip() == "done"
 
 
+def test_failure_snapshot_precedes_zero_process_exit(invoke, tmp_path):
+    with pytest.raises(RuntimeError, match="nonfinite joint"):
+        invoke("from pathlib import Path; import json; "
+               "Path('failure.json').write_text(json.dumps({'error': 'nonfinite joint'}))")
+    state = record(tmp_path)
+    assert state["runner_returncode"] == 0
+    assert state["cleanup_complete"]
+
+
 @pytest.mark.parametrize("ignore_term", [False, True])
 @pytest.mark.parametrize("exitcode", [0, 7])
 def test_orphan_cleaned_even_after_leader_exits(invoke, tmp_path, ignore_term, exitcode):
