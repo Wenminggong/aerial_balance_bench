@@ -50,6 +50,53 @@ _LOG_BUFFERS = {
 HUMAN_STEP_EXTRA_FIELDS = (*_LOG_BUFFERS, "human_behavior_type_id")
 
 
+class StartupFeedback:
+    """Causal endpoint velocity response with independent episode clocks."""
+
+    def __init__(self, cfg, n: int, device: torch.device):
+        def parameter(name: str) -> torch.Tensor:
+            value = torch.as_tensor(getattr(cfg, "human_feedback_" + name), device=device,
+                                    dtype=torch.float32).flatten()
+            if value.numel() not in (1, n) or not torch.isfinite(value).all():
+                raise ValueError(f"human_feedback_{name} requires a finite scalar or {n} values")
+            return value.expand(n).reshape(n, 1)
+
+        self.kp, self.kv, self.ktheta, self.bias = (
+            parameter(name) for name in ("kp", "kv", "ktheta", "bias")
+        )
+        self.tau, self.startup = parameter("tau_s"), parameter("startup_s")
+        delay = parameter("delay_frames")
+        if (delay < 0).any() or (delay != delay.round()).any() or (self.tau < 0).any() or (self.startup < 0).any():
+            raise ValueError("Feedback time constants and integer frame delays must be nonnegative")
+        self.delay = delay[:, 0].long()
+        self.rows = torch.arange(n, device=device)
+        self.queue = torch.zeros((int(self.delay.max()) + 1, n), device=device, dtype=torch.float32)
+        self.cursor = 0
+        self.count = torch.zeros((n, 1), device=device, dtype=torch.long)
+        self.first, self.ramped, self.delayed, self.filtered = (
+            torch.zeros_like(self.tau) for _ in range(4)
+        )
+
+    def reset(self, ids):
+        self.count[ids] = 0
+        for value in (self.first, self.ramped, self.delayed, self.filtered):
+            value[ids] = 0
+        self.queue[:, ids] = 0
+
+    def step(self, error, velocity, theta, dt):
+        ramp = torch.where(self.startup > 0, -torch.expm1(-self.count * dt / self.startup), 1.)
+        self.ramped.copy_(ramp * (self.kp * error + self.kv * velocity + self.ktheta * theta + self.bias))
+        self.first.copy_(torch.where(self.count == 0, self.ramped, self.first))
+        self.queue[self.cursor] = self.ramped[:, 0]
+        past = self.queue[(self.cursor - self.delay) % len(self.queue), self.rows].unsqueeze(1)
+        self.delayed.copy_(torch.where(self.count < self.delay[:, None], self.first, past))
+        weight = -torch.expm1(-dt / self.tau)
+        self.filtered.lerp_(self.delayed, weight)
+        self.count.add_(1)
+        self.cursor = (self.cursor + 1) % len(self.queue)
+        return self.filtered
+
+
 class HumanBehaviorModel:
     """Cascaded PID + error-dependent disruption + recentering + OU velocity.
 
@@ -58,7 +105,7 @@ class HumanBehaviorModel:
     Configuration is fixed for the lifetime of the model.
     """
 
-    MODE_IDS = {"cooperative": 0, "random-walk": 1, "disturbed": 2}
+    MODE_IDS = {"cooperative": 0, "random-walk": 1, "disturbed": 2, "feedback_startup": 3}
     _INTERNAL_BUFFERS = (
         "error_prev1", "error_prev2", "theta_target", "theta_error_prev1",
         "theta_error_prev2", "vel_target", "vel_increment", "acc_sum", "acc_count",
@@ -83,6 +130,8 @@ class HumanBehaviorModel:
         )
         self.ramp_counter = torch.zeros((self.num_envs, 1), device=self.device, dtype=torch.long)
         self.decimation = 1
+        self.feedback = StartupFeedback(cfg, self.num_envs, self.device) if self.mode == "feedback_startup" else None
+        self.ou_generator: torch.Generator | None = None
 
     def _validate_config(self):
         cfg = self.cfg
@@ -145,6 +194,9 @@ class HumanBehaviorModel:
         self.ramp_counter[ids] = 0
         self.pos_ref[ids] = self._column(position_reference)[ids]
         self.enabled[ids] = float(self.active)
+        if self.feedback is not None:
+            self.feedback.reset(ids)
+            return
         if not self.active:
             return
         cfg = self.cfg
@@ -175,12 +227,17 @@ class HumanBehaviorModel:
         for name in ("vel_ti", "vel_td", "vel_max_acc"):
             getattr(self, name)[ids] = getattr(cfg, "human_" + name)
 
-    def initialize_history(self, env_ids: Sequence[int] | torch.Tensor, error: torch.Tensor):
+    def initialize_history(self, env_ids: Sequence[int] | torch.Tensor, error: torch.Tensor,
+                           *, initial_velocity: torch.Tensor | None = None):
         """Initialize after the task and physical state have finished resetting."""
         ids = self._ids(env_ids)
         values = self._column(error)[ids]
         self.error_prev1[ids] = values
         self.error_prev2[ids] = values
+        if self.feedback is not None and self.active and initial_velocity is not None:
+            velocity = self._column(initial_velocity)[ids]
+            self.feedback.filtered[ids] = velocity
+            self.vel_cmd[ids] = velocity
 
     @staticmethod
     def _integral(kp: torch.Tensor, ti: torch.Tensor, error: torch.Tensor, dt: float) -> torch.Tensor:
@@ -190,6 +247,7 @@ class HumanBehaviorModel:
     def prepare_step(
         self, error: torch.Tensor, theta: torch.Tensor, position: torch.Tensor,
         step_dt: float, decimation: int, *, noise: torch.Tensor | None = None,
+        ball_velocity: torch.Tensor | None = None,
     ):
         """Update once per control step. Optional standard-normal samples aid replay."""
         dt = float(step_dt)
@@ -203,6 +261,18 @@ class HumanBehaviorModel:
         if not self.active:
             return
         error, theta, position = (self._column(x) for x in (error, theta, position))
+        if self.feedback is not None:
+            if ball_velocity is None:
+                raise ValueError("feedback_startup requires pre-step ball_velocity")
+            filtered = self.feedback.step(error, self._column(ball_velocity), theta, dt)
+            self.behavior_term.copy_(self.feedback.ramped)
+            self.vel_des.copy_(filtered)
+            limit = float(self.cfg.human_vel_max_speed)
+            self.vel_target.copy_(filtered.clamp(-limit, limit) if limit > 0 else filtered)
+            delta = self.vel_target - self.vel_cmd
+            self.acc_cmd.copy_(delta / dt)
+            self.vel_increment.copy_(delta / self.decimation)
+            return
         d1 = error - self.error_prev1
         d2 = error - 2 * self.error_prev1 + self.error_prev2
         delta_theta = self.angle_kp * d1 + self._integral(self.angle_kp, self.angle_ti, error, dt)
@@ -238,7 +308,13 @@ class HumanBehaviorModel:
         self.pos_feedback_raw.copy_(cap * torch.tanh(self.pos_k_base * effective / max(cap, 1e-6)))
         self.pos_feedback.add_(dt / (self.pos_corr_tau + dt) * (self.pos_feedback_raw - self.pos_feedback))
         if self.cfg.human_ou_enabled:
-            xi = torch.randn_like(self.ou_state) if noise is None else self._column(noise)
+            if noise is not None:
+                xi = self._column(noise)
+            elif self.ou_generator is not None:
+                xi = torch.randn(self.ou_state.shape, device=self.device, dtype=self.ou_state.dtype,
+                                 generator=self.ou_generator)
+            else:
+                xi = torch.randn_like(self.ou_state)
             self.ou_state.add_(self.ou_theta * (self.cfg.external_disturbance_ou_mu - self.ou_state) * dt
                                + self.ou_sigma * math.sqrt(dt) * xi)
             clip = float(self.cfg.external_disturbance_ou_clip)
@@ -279,4 +355,8 @@ class HumanBehaviorModel:
         """Return live per-environment diagnostics; caller snapshots before reset."""
         state = {key: getattr(self, name)[:, 0] for key, name in _LOG_BUFFERS.items()}
         state["human_behavior_type_id"] = self.behavior_type_id
+        if self.feedback is not None:
+            state.update(human_feedback_ramped_z=self.feedback.ramped[:, 0],
+                         human_feedback_delayed_z=self.feedback.delayed[:, 0],
+                         human_feedback_filtered_z=self.feedback.filtered[:, 0])
         return state

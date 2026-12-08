@@ -2,6 +2,14 @@
 
 用三组 `_03` 仿真训练固定目标球位的后验估计器，在冻结权重后回放仿真测试与真人试验。原实验比较种子 2026 下的两个 FMPE 模型，扩展实验比较六种配置、三个训练种子和一个解析先验。
 
+## 真人平衡行为的分人辨识
+
+分别在两名操作者的完整实物试验上拟合级联 PID 与状态反馈，按人的留出手速 RMSE 等权选结构。运行 `python -m offline_sbi_with_flow_matching.operator_fit` 的 `prepare`、`selfcheck`、`fit`、`report` 四个阶段，结果写入独立的 `results/human_model_by_operator_v1/`。[协议与运行命令](docs/human_model_by_operator.md) · [结果、图表与个人参数](results/human_model_by_operator_v1/analysis/report.md)
+
+## 拟合人模型的闭环验证
+
+使用归档的无人机随机悬停扰动，检验两个个人代表模型、十二套近优参数以及中等强度 PID 和零手速对照对三个不同目标的追踪能力。[模型配置与运行命令](docs/human_model_closed_loop.md) · [闭环结果与逐人判断](results/human_model_closed_loop_v1/analysis/report.md)
+
 ## 仿真与实物的人端行为差异
 
 用目标和起始球位匹配的轨迹比较手速、纠偏时机及球–梁响应，再在相同的实物状态历史上比较级联 PID、一阶响应、纯延迟和状态反馈。运行 `python -m offline_sbi_with_flow_matching.behavior_gap` 可重建 `results/sim03_real_behavior_gap/` 下的数表与图。[分析结果与下一批仿真采集建议](docs/sim03_real_behavior_gap.md)

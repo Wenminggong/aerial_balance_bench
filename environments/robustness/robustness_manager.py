@@ -139,6 +139,14 @@ class RobustnessManagerCfg:
     external_disturbance_ou_clip: float = 0.05
     # Human endpoint model. Legacy disturbance configs select random-walk.
     human_behavior_type: str = "random-walk"
+    # feedback_startup only. A scalar is shared; a sequence supplies one value per environment.
+    human_feedback_kp: float | tuple[float, ...] = 0.0
+    human_feedback_kv: float | tuple[float, ...] = 0.0
+    human_feedback_ktheta: float | tuple[float, ...] = 0.0
+    human_feedback_bias: float | tuple[float, ...] = 0.0
+    human_feedback_delay_frames: int | tuple[int, ...] = 0
+    human_feedback_tau_s: float | tuple[float, ...] = 0.0
+    human_feedback_startup_s: float | tuple[float, ...] = 0.0
     human_angle_kp_min: float = 0.2
     human_angle_kp_max: float = 0.5
     human_angle_ti_min: float = 1.0
@@ -315,6 +323,7 @@ class RobustnessManager:
             env.pb - pg, env.theta,
             env.drone_rope_plank.data.joint_pos[:, env.slider_holder_joint_ids],
             env.step_dt, env.cfg.decimation,
+            ball_velocity=env.vb if self.human_behavior.feedback is not None else None,
         )
 
     def before_physics_step(self, env):
@@ -337,8 +346,8 @@ class RobustnessManager:
     def after_state_reset(self, env, env_ids: torch.Tensor):
         """Initialize histories only after task reset and state refresh finish."""
         pg, _ = env.task.get_reference(env.episode_length_buf)
-        self.human_behavior.initialize_history(env_ids, env.pb - pg)
         self._record_human_measurement(env, env_ids, accumulate=False)
+        self.human_behavior.initialize_history(env_ids, env.pb - pg, initial_velocity=self.human_behavior.vel)
 
     def get_state(self) -> dict[str, torch.Tensor]:
         """Return robustness state for logging and diagnostics."""

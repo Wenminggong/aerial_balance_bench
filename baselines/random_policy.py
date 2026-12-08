@@ -131,13 +131,20 @@ class RandomPolicy(BasePolicy):
         self.acceleration_clipped[ids] = False
 
     @torch.no_grad()
-    def act(self, observations: dict[str, torch.Tensor] | torch.Tensor, extras: dict | None = None) -> torch.Tensor:
+    def act(self, observations: dict[str, torch.Tensor] | torch.Tensor, extras: dict | None = None, *,
+            ou_velocity: torch.Tensor | None = None) -> torch.Tensor:
+        """Optionally replay the exogenous OU velocity before live height feedback."""
         obs = self._extract_policy_observation(observations)
         if obs.ndim != 2 or obs.shape[0] != self.num_envs or obs.shape[1] <= ObservationIndex.DRZ:
             raise ValueError("Expected a batched policy observation containing drz")
-        noise = torch.randn((self.num_envs, 1), generator=self.noise_generator,
-                            device=self.device, dtype=torch.float32)
-        self.ou_noise.mul_(self.ou_decay).add_(self.ou_innovation_std * noise)
+        if ou_velocity is None:
+            noise = torch.randn((self.num_envs, 1), generator=self.noise_generator,
+                                device=self.device, dtype=torch.float32)
+            self.ou_noise.mul_(self.ou_decay).add_(self.ou_innovation_std * noise)
+        else:
+            if ou_velocity.shape not in ((self.num_envs,), (self.num_envs, 1)):
+                raise ValueError("ou_velocity requires one value per environment")
+            self.ou_noise.copy_(ou_velocity.reshape(self.num_envs, 1))
         self.height_error.copy_(obs[:, ObservationIndex.DRZ:ObservationIndex.DRZ + 1])
         self.height_feedback.copy_(-self.cfg.height_kp * self.height_error)
         self.raw_velocity_target.copy_(self.ou_noise + self.height_feedback)

@@ -33,6 +33,54 @@ def make_model(mode="cooperative", n=1, **overrides):
     return model
 
 
+def test_feedback_timing_and_partial_reset_without_cross_lane_history():
+    model = make_model("feedback_startup", n=2, human_feedback_kp=1.,
+                       human_feedback_delay_frames=(0, 2), human_feedback_tau_s=(0., .1),
+                       human_feedback_startup_s=0.)
+    h0 = torch.tensor([.2, -.2])
+    zero = torch.zeros(2)
+    model.initialize_history([0, 1], zero, initial_velocity=h0)
+    expected = -.2
+    rho = math.exp(-.1 / .1)
+    for step, value in enumerate((.7, .8, .9, 1.0)):
+        if step == 2:
+            model.reset([0], zero)
+            model.initialize_history([0], zero, initial_velocity=h0)
+        before = model.vel_cmd.clone()
+        model.prepare_step(torch.full((2,), value), zero, zero, .1, 3, ball_velocity=zero)
+        delayed = .7 if step < 3 else .8
+        expected = rho * expected + (1 - rho) * delayed
+        target = torch.tensor([[value], [expected]])
+        for i in range(1, 4):
+            torch.testing.assert_close(model.advance_substep(), before + i / 3 * (target - before))
+        torch.testing.assert_close(model.get_state()["human_feedback_delayed_z"], torch.tensor([value, delayed]))
+    assert model.feedback.count.flatten().tolist() == [2, 4]
+    assert model.get_state()["human_behavior_type_id"].tolist() == [3, 3]
+
+
+def test_feedback_uses_causal_ball_velocity_and_preserves_rng_and_old_log_schema():
+    zero, ids = torch.zeros(1), torch.arange(1)
+    state = torch.random.get_rng_state()
+    model = make_model("feedback_startup", human_feedback_kv=.5, human_feedback_ktheta=-1.)
+    assert torch.equal(torch.random.get_rng_state(), state)
+    with pytest.raises(ValueError, match="ball_velocity"):
+        model.prepare_step(zero, zero, zero, 1/60, 1)
+    model.prepare_step(zero, torch.tensor([.03]), zero, 1/60, 1, ball_velocity=torch.tensor([.10]))
+    assert model.advance_substep().item() == pytest.approx(.02)
+    assert set(make_model("random").get_state()) == set(HUMAN_STEP_EXTRA_FIELDS)
+    model.reset(ids, zero)
+    assert torch.count_nonzero(model.feedback.filtered) == 0
+
+
+@pytest.mark.parametrize("options", [
+    {"human_feedback_kp": (1., 2.)}, {"human_feedback_kv": float("nan")},
+    {"human_feedback_tau_s": -.1}, {"human_feedback_delay_frames": 1.5},
+])
+def test_invalid_feedback_parameters(options):
+    with pytest.raises(ValueError):
+        make_model("feedback_startup", **options)
+
+
 def test_bounded_speed_resists_persistent_error_in_both_directions_and_resets_partially():
     model = make_model(n=2, human_vel_max_speed=1., human_pos_corr_max=2.,
                        human_pos_feedback_sample=False, human_pos_deadzone=.2,

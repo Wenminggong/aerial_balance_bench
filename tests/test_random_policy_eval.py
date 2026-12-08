@@ -248,11 +248,20 @@ def test_main_reports_errors_before_kit_shutdown_and_checks_names_before_launch(
         assert "RuntimeError: original evaluation failure" in capsys.readouterr().err
 
 
-def test_new_yaml_preserves_human_settings_and_resolves_shared_limits():
+def test_random_hover_yaml_uses_supported_human_strength_and_resolves_shared_limits():
     config = yaml.safe_load((ROOT / "environments/configs/human_cooperative_random_eval.yaml").read_text())
     original = yaml.safe_load((ROOT / "environments/configs/human_cooperative_eval.yaml").read_text())
+    # The random-hover example selects a narrower cooperative strength profile.
+    # The plant, timing and disturbance settings are shared with the base YAML.
+    gains = ("human_angle_kp", "human_angle_ti", "human_angle_td", "human_vel_kp")
+    gain_keys = {gain + suffix for gain in gains for suffix in ("_min", "_max")}
     for key, value in original["robustness"].items():
-        assert config["robustness"][key] == value
+        if key not in gain_keys:
+            assert config["robustness"][key] == value
+    for gain in gains:
+        low, high = gain + "_min", gain + "_max"
+        assert (original["robustness"][low] <= config["robustness"][low]
+                <= config["robustness"][high] <= original["robustness"][high])
     assert config["env"]["episode_length_s"] == config["unified_tracking_evaluator"]["episode_length_s"] == 30
     for key in ("action_delay_enabled", "velocity_response_enabled", "ball_mass_variation_enabled", "controller_gain_variation_enabled"):
         assert config["robustness"][key] is False
@@ -265,7 +274,7 @@ def test_new_yaml_preserves_human_settings_and_resolves_shared_limits():
     resolved = resolve_random_policy_cfg(cfg, interface_name=config["interface_name"], env_seed=config["env"]["seed"],
                                          interface_max_acc=config["velocity_interface"]["max_acc"],
                                          interface_max_velocity=config["velocity_interface"]["max_velocity"])
-    assert resolved.max_acc == 0.5 and resolved.max_velocity == 0.05 and resolved.seed == 2026
+    assert resolved.max_acc == 0.5 and resolved.max_velocity == 0.10 and resolved.seed == 2026
 
 
 def test_config_builder_synchronizes_duration_cli_device_and_control_period(monkeypatch):

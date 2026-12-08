@@ -11,10 +11,12 @@ historical Human_Drone_Balance project or any drone baseline controller.
 `robustness.enabled && robustness.external_disturbance_enabled` enables human
 motion. Both switches retain their existing meaning as the gate for endpoint
 motion. `human_behavior_type` defaults to `random-walk`; `random` is an alias.
-The other modes are `cooperative` and `disturbed`. Mode names are case-insensitive.
-One mode is selected for the run, with independent parameters per environment,
-resampled only when that environment resets. Runtime mode switching is not
-supported.
+The other modes are `cooperative`, `disturbed` and `feedback_startup`. Mode names
+are case-insensitive. One mode is selected for the run. The three legacy modes
+sample their configured parameters at reset. The fitted feedback mode keeps its
+supplied parameters and resets its episode clock, delay history and hand speed.
+Its configuration, timing and closed-loop validation are documented in the
+[feedback experiment protocol](../offline_sbi_with_flow_matching/docs/human_model_closed_loop.md).
 
 **This replaces the historical pure OU protocol.** Old YAML files remain
 loadable, but active disturbances now include position recentering, acceleration
@@ -39,7 +41,7 @@ Human measurements are diagnostics, not additional policy observation channels.
 Controller/checkpoint compatibility does not guarantee the original performance
 under human motion, especially under `disturbed` behavior.
 
-## Equations and signs
+## Equations and signs for the PID and OU modes
 
 At control step k, use the current task reference and physical state:
 
@@ -215,12 +217,13 @@ measurements, parameters and commands. There is no evaluator metric change.
 
 | Field(s) | Meaning |
 | --- | --- |
-| `human_enabled`, `human_behavior_type_id` | Active flag; 0 cooperative, 1 random-walk, 2 disturbed (configured mode even when disabled) |
+| `human_enabled`, `human_behavior_type_id` | Active flag and configured mode ID, 0 cooperative, 1 random-walk, 2 disturbed, 3 feedback_startup |
 | `human_pos_z`, `human_pos_ref_z` | Joint displacement and default displacement, m |
 | `human_vel_z` | Actual joint velocity at the end of the control step, m/s |
 | `human_acc_z` | Mean actual joint acceleration over that step's physics samples, m/s² |
 | `human_target_vel_z`, `human_target_acc_z` | Last submitted velocity and control-step commanded acceleration |
 | `human_desired_vel_z` | Desired velocity before final acceleration limiting |
+| `human_feedback_ramped_z`, `human_feedback_delayed_z`, `human_feedback_filtered_z` | Startup-weighted, delayed and first-order velocity for `feedback_startup`, in m/s. Random-hover rollouts archive these optional diagnostics. |
 | `human_cooperative_term_z`, `human_disturbed_term_z`, `human_behavior_target_vel_z` | Behavior contributions and their sum, m/s |
 | `human_pos_feedback_raw_vel_z`, `human_pos_feedback_vel_z` | Raw and filtered recentering contributions, m/s |
 | `human_ou_drift_vel_z` | OU contribution, m/s |
@@ -229,8 +232,8 @@ measurements, parameters and commands. There is no evaluator metric change.
 | `human_pos_k_base/deadzone/corr_tau`, `human_ou_theta/sigma` | Actual per-environment sampled parameters |
 | `human_angle_kp/ti/td`, `human_vel_kp/ti/td/max_acc`, `human_angle_max_theta_change` | Actual PID parameters; logged angle increment is in radians |
 
-Slash-separated table entries denote separate fields. The complete field list
-is `HUMAN_STEP_EXTRA_FIELDS` in the pure Torch model module. The old
+Slash-separated table entries denote separate fields. All modes publish the common
+`HUMAN_STEP_EXTRA_FIELDS` from the pure Torch model module. The old
 `external_disturbance_vel_z` remains a **command**, now an alias for
 `human_target_vel_z`; it must not be interpreted as measured hand velocity.
 The old OU parameter fields report the parameters actually used in the mode.

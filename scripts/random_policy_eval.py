@@ -214,8 +214,9 @@ def _tensor_to_numpy(value: torch.Tensor) -> np.ndarray:
 
 
 def _collect_step_extras(infos: dict[str, Any]) -> dict[str, np.ndarray]:
-    return {key: _tensor_to_numpy(value) for key in STEP_EXTRA_FIELDS
-            if isinstance(value := infos.get("step", {}).get(key), torch.Tensor)}
+    step = infos.get("step", {})
+    fields = (*STEP_EXTRA_FIELDS, *(key for key in step if key.startswith("human_feedback_")))
+    return {key: _tensor_to_numpy(value) for key in fields if isinstance(value := step.get(key), torch.Tensor)}
 
 
 def _collect_benchmark_metrics(infos: dict) -> dict:
@@ -267,6 +268,9 @@ def run_rollout(env, policy: RandomPolicy, *, max_steps: int, target_episodes: i
                     raise RuntimeError(f"Missing terminal-safe step.{key} measurement")
             for key in STEP_EXTRA_FIELDS:
                 record("step_" + key, step_extras.get(key, np.full(num_envs, np.nan, dtype=np.float32)))
+            for key, value in step_extras.items():
+                if key.startswith("human_feedback_"):
+                    record("step_" + key, value)
             diagnostics.update(policy_state, step_extras, terminated_np, truncated_np)
             final_metrics = _collect_benchmark_metrics(infos)
             benchmark_records.append(final_metrics)
