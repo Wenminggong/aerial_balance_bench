@@ -144,6 +144,17 @@ class Prepared:
     ids: dict[str, list[int]]
     audit: dict
 
+    groups = GROUPS
+
+    @property
+    def paired_env_count(self) -> int | None:
+        """The _03 recordings share an environment/goal axis across strengths."""
+        return len(self.goals)
+
+    def read_batch(self, keys: np.ndarray, stop: int) -> tuple[np.ndarray, np.ndarray]:
+        group, env = np.divmod(keys, len(self.goals))
+        return self.features[group, env, :stop], self.goals[env]
+
     @classmethod
     def open(cls, run: Path) -> Prepared:
         path = run / "prepared"

@@ -43,8 +43,8 @@ def read_gru_errors(domain: str, manifest: dict) -> tuple[pd.DataFrame, list[int
     return paired, seeds
 
 
-def aggregate(paired: pd.DataFrame) -> pd.DataFrame:
-    long = paired.melt(id_vars=["group", "id", "score_time_s"], value_vars=[GRU, BAYES],
+def aggregate(paired: pd.DataFrame, methods: tuple[str, ...] = (GRU, BAYES)) -> pd.DataFrame:
+    long = paired.melt(id_vars=["group", "id", "score_time_s"], value_vars=list(methods),
                        var_name="method", value_name="error_cm")
     return (long.groupby(["group", "method", "score_time_s"])["error_cm"]
             .agg(n_trials="size", mean_abs_error_cm="mean", sample_variance_cm2="var", sample_sd_cm="std")
@@ -63,36 +63,51 @@ def window_table(curves: pd.DataFrame, groups: tuple[str, ...]) -> str:
     return "\n".join(rows)
 
 
-def plot_curves(curves: pd.DataFrame, groups: dict[str, str], output: Path) -> None:
+def plot_curves(curves: pd.DataFrame, groups: dict[str, str], output: Path,
+                styles: dict[str, tuple[str, str, str]] | None = None) -> None:
     matplotlib.use("Agg")
     from matplotlib import pyplot as plt
 
-    styles = {GRU: ("GRU + FMPE", "#1c6595", "-"), BAYES: ("连续贝叶斯（response）", "#b35319", "--")}
+    if styles is None:
+        styles = {GRU: ("GRU + FMPE", "#1c6595", "-"), BAYES: ("连续贝叶斯（response）", "#b35319", "--")}
     settings = {"font.family": "sans-serif", "font.sans-serif": ["WenQuanYi Micro Hei", "Noto Sans CJK SC",
                 "Noto Sans CJK JP", "DejaVu Sans"], "pdf.fonttype": 42, "axes.unicode_minus": False,
                 "axes.spines.top": False, "axes.spines.right": False, "font.size": 11}
     with plt.rc_context(settings):
-        width = 11.2 if len(groups) == 2 else 14.4
-        fig, axes = plt.subplots(1, len(groups), sharex=True, sharey=True, figsize=(width, 4.7))
-        for ax, (group, title) in zip(axes, groups.items()):
+        columns = min(len(groups), 4)
+        rows = (len(groups) + columns - 1) // columns
+        width = {1: 5.6, 2: 11.2, 3: 14.4, 4: 16.8}[columns]
+        height = 4.7 if rows == 1 else 3.0 * rows + 1.0
+        fig, axes = plt.subplots(rows, columns, sharex=True, sharey=True, squeeze=False, figsize=(width, height))
+        for i, (group, title) in enumerate(groups.items()):
+            ax = axes.flat[i]
             subset = curves.loc[curves["group"] == group]
             for method, (label, color, line) in styles.items():
                 data = subset.loc[subset["method"] == method]
                 t, mean, sd = data[["score_time_s", "mean_abs_error_cm", "sample_sd_cm"]].to_numpy().T
                 ax.fill_between(t, np.maximum(0, mean - sd), mean + sd, color=color, alpha=0.16, linewidth=0)
                 ax.plot(t, mean, color=color, linestyle=line, linewidth=2.2, label=label)
-            ax.set_title(f'{title}   (n = {int(subset["n_trials"].iloc[0])})', fontsize=14)
-            ax.set_xlabel("试验时间（s）")
+            ax.set_title(f'{title}   (n = {int(subset["n_trials"].iloc[0])})', fontsize=14 if rows == 1 else 11)
+            if i + columns >= len(groups):
+                ax.set_xlabel("试验时间（s）")
             ax.grid(axis="y", alpha=0.23)
             ax.set_axisbelow(True)
             ax.margins(x=0)
-        axes[0].set_ylabel("后验中位数的平均绝对误差（cm）")
-        axes[0].set_xlim(0, np.ceil(curves["score_time_s"].max()))
-        axes[0].set_ylim(0, 1.05 * (curves["mean_abs_error_cm"] + curves["sample_sd_cm"]).max())
-        fig.legend(*axes[0].get_legend_handles_labels(), loc="upper center", bbox_to_anchor=(0.5, 1.0),
-                   ncol=2, frameon=False)
+        for ax in list(axes.flat)[len(groups):]:
+            ax.set_visible(False)
+        first = axes[0, 0]
+        ylabel = "后验中位数的平均绝对误差（cm）"
+        if rows == 1:
+            first.set_ylabel(ylabel)
+            fig.subplots_adjust(left=0.082, right=0.98, bottom=0.205, top=0.81, wspace=0.12)
+        else:
+            fig.supylabel(ylabel, x=0.018, fontsize=12)
+            fig.subplots_adjust(left=0.065, right=0.985, bottom=0.105, top=0.915, wspace=0.12, hspace=0.28)
+        first.set_xlim(0, np.ceil(curves["score_time_s"].max()))
+        first.set_ylim(0, 1.05 * (curves["mean_abs_error_cm"] + curves["sample_sd_cm"]).max())
+        fig.legend(*first.get_legend_handles_labels(), loc="upper center", bbox_to_anchor=(0.5, 1.0),
+                   ncol=len(styles), frameon=False)
         fig.text(0.5, 0.035, "阴影为各时刻试验间的 ±1 个样本标准差，下界截于 0 cm。", ha="center", fontsize=10)
-        fig.subplots_adjust(left=0.082, right=0.98, bottom=0.205, top=0.81, wspace=0.12)
         for suffix in ("png", "pdf"):
             fig.savefig(output / f"median_mae_over_time.{suffix}", dpi=220, facecolor="white")
         plt.close(fig)

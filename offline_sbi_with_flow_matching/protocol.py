@@ -96,6 +96,13 @@ class Protocol:
     bootstrap_draws: int = 2000
 
 
+@dataclass(frozen=True)
+class MedianMAEProtocol(Protocol):
+    epochs: int = 150
+    control_epochs: int = 100
+    selection_metric: str = "validation_macro_median_mae_m"
+
+
 def run_directory(run_id: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", run_id):
         raise ValueError("run-id must be a single directory name beginning with a letter or digit")

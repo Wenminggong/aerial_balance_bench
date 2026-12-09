@@ -1,6 +1,6 @@
 # 人–无人机平衡球的离线目标后验估计
 
-用三组 `_03` 仿真训练固定目标球位的后验估计器，在冻结权重后回放仿真测试与真人试验。原实验比较种子 2026 下的两个 FMPE 模型，扩展实验比较六种配置、三个训练种子和一个解析先验。
+用仿真的人平衡行为训练固定目标球位的后验估计器，在冻结权重后回放仿真测试与真人试验。三组 `_03` 仿真用于种子 2026 的原实验，以及六种配置、三个训练种子和一个解析先验的扩展比较。另一个实验使用 12 组 `feedback_startup` 数据，对比三个种子下的 GRU + FMPE 和 Transformer + FMPE。
 
 ## 真人平衡行为的分人辨识
 
@@ -9,6 +9,16 @@
 ## 拟合人模型的闭环验证
 
 使用归档的无人机随机悬停扰动，检验两个个人代表模型、十二套近优参数以及中等强度 PID 和零手速对照对三个不同目标的追踪能力。[模型配置与运行命令](docs/human_model_closed_loop.md) · [闭环结果与逐人判断](results/human_model_closed_loop_v1/analysis/report.md)
+
+## 随机目标下的反馈型人行为仿真采集
+
+使用 `feedback_startup` 人模型采集了 12 组、共 24,000 条正式轨迹。采集入口为 `python -m offline_sbi_with_flow_matching.feedback_collection`，数据位于 `results/feedback_startup_24k_v1_seed2026/`。[采集协议与读取示例](docs/feedback_startup_collection.md) · [分组结果与覆盖图](results/feedback_startup_24k_v1_seed2026/collection_report.md) · [早停原因分析](results/feedback_startup_24k_v1_seed2026/early_termination_analysis/report.md)
+
+## 使用反馈型人行为数据训练 FMPE
+
+沿用采集时的划分，保留完整的 30 s 轨迹。用 16,360 条轨迹训练 GRU 和 Transformer，两种架构各训练三个种子。在两组实物数据上选出全程 MAE 最低的新架构，与已归档的原 GRU 和连续贝叶斯比较。运行入口为 `python -m offline_sbi_with_flow_matching.feedback_fmpe`。[训练协议与命令](docs/feedback_startup_fmpe.md) · [实验结果](results/feedback_startup_fmpe_3seed_v1/report.md)
+
+本批反馈仿真还支持按后验中位数 MAE 早停的三种子复训，比较原 CRPS/100、MAE/100 与 MAE/150。两套仿真和两名操作者均与连续贝叶斯逐帧配对。[MAE 复训设计与命令](docs/feedback_startup_fmpe_mae150.md) · [三套测试结果与设置差异](results/feedback_startup_fmpe_mae150_3seed_v2/report.md)
 
 ## 仿真与实物的人端行为差异
 

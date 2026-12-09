@@ -13,7 +13,7 @@ METRICS = ["crps", "mae", "rmse", "coverage50", "width50", "coverage90", "width9
 TRIAL_KEYS = ["model", "domain", "group", "id", "goal_m"]
 
 
-def trial_metrics(frames: pd.DataFrame) -> pd.DataFrame:
+def trial_metrics(frames: pd.DataFrame, metrics: list[str] = METRICS) -> pd.DataFrame:
     error = frames["median"] - frames["goal_m"]
     scored = frames.assign(mae=error.abs(), rmse=error ** 2,
                            coverage50=frames["goal_m"].between(frames["q25"], frames["q75"]),
@@ -23,7 +23,7 @@ def trial_metrics(frames: pd.DataFrame) -> pd.DataFrame:
     for label, (lo, hi) in WINDOWS.items():
         part = scored[(scored["score_time_s"] > lo + 1e-9) & (scored["score_time_s"] <= hi + 1e-9)]
         grouped = part.groupby(TRIAL_KEYS, sort=True)
-        table = grouped[METRICS].mean()
+        table = grouped[metrics].mean()
         table["rmse"] = np.sqrt(table["rmse"])
         table["n_readouts"] = grouped.size()
         windows.append(table.reset_index().assign(window=label))

@@ -121,19 +121,30 @@ def replay(model: PosteriorModel, trials: Sequence[Trial], interval: float, part
             offset += count
 
 
-def validation_crps(model: PosteriorModel, trials: Sequence[Trial], cfg: Protocol, batch: int) -> float:
+def validation_scores(model: PosteriorModel, trials: Sequence[Trial], cfg: Protocol, batch: int,
+                      groups: Sequence[str] = GROUPS) -> tuple[float, float]:
+    """Macro CRPS and median MAE from a single causal validation pass, in metres."""
     by_group = defaultdict(list)
     for result in replay(model, trials, cfg.validation_interval_s, cfg.validation_particles,
                          cfg.heun_steps, batch):
-        by_group[result.trial.group].append(float(result.statistics[:, CRPS].mean()))
-    if set(by_group) != set(GROUPS):
-        raise ValueError("Validation requires all three simulation strengths")
-    return float(np.mean([np.mean(scores) for scores in by_group.values()]))
+        median = result.statistics[:, STAT_FIELDS.index("median")].astype(np.float64)
+        mae = np.abs(median - result.trial.goal).mean()
+        by_group[result.trial.group].append((float(result.statistics[:, CRPS].mean()), mae))
+    if set(by_group) != set(groups):
+        raise ValueError(f"Validation requires every simulation group: {groups}")
+    crps, mae = np.mean([np.mean(scores, axis=0) for scores in by_group.values()], axis=0)
+    return float(crps), float(mae)
 
 
-def resolution_check(model: PosteriorModel, trials: Sequence[Trial], cfg: Protocol, batch: int) -> dict:
+def validation_crps(model: PosteriorModel, trials: Sequence[Trial], cfg: Protocol, batch: int,
+                    groups: Sequence[str] = GROUPS) -> float:
+    return validation_scores(model, trials, cfg, batch, groups)[0]
+
+
+def resolution_check(model: PosteriorModel, trials: Sequence[Trial], cfg: Protocol, batch: int,
+                     groups: Sequence[str] = GROUPS) -> dict:
     """Compare identical validation prefixes at nominal and double integration resolution."""
-    chosen = [trial for group in GROUPS for trial in [t for t in trials if t.group == group][:4]]
+    chosen = [trial for group in groups for trial in [t for t in trials if t.group == group][:4]]
     base = replay(model, chosen, cfg.score_interval_s, cfg.score_particles, cfg.heun_steps, batch)
     fine = replay(model, chosen, cfg.score_interval_s, 2 * cfg.score_particles, 2 * cfg.heun_steps, batch)
     errors = np.concatenate([np.abs(a.statistics - b.statistics) for a, b in zip(base, fine)])

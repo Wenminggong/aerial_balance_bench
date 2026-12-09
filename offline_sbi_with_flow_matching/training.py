@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import shutil
 from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter
@@ -13,15 +14,17 @@ import torch
 from refine_offline_human_intent_estimation.data.core import sha256
 from .datasets import Prepared
 from .models import PosteriorModel, goal_coordinate
-from .protocol import DT, GOAL_MAX, GROUPS, MODELS, SPLIT_SEED, VARIANTS, Protocol, dump_json, publish_directory
-from .scoring import validation_crps
+from .protocol import (DT, GOAL_MAX, GROUPS, MODELS, SPLIT_SEED, VARIANTS, MedianMAEProtocol,
+                       Protocol, dump_json, publish_directory)
+from .scoring import validation_scores
 
 
-def epoch_batches(ids: list[int], n_envs: int, epoch: int, cfg: Protocol) -> Iterator[tuple]:
+def epoch_batches(ids: list[int], n_envs: int | None, epoch: int, cfg: Protocol) -> Iterator[tuple]:
     """Same batch order, native readout frames and flow draws for either encoder."""
     order_rng, prefix_rng, flow_rng = [np.random.default_rng([cfg.seed, epoch, stream])
                                       for stream in range(3)]
-    keys = np.concatenate([g * n_envs + np.asarray(ids) for g in range(len(GROUPS))])
+    keys = (np.array(ids, dtype=np.int64, copy=True) if n_envs is None else
+            np.concatenate([g * n_envs + np.asarray(ids) for g in range(len(GROUPS))]))
     order_rng.shuffle(keys)
     # Zero-based indices: frame 299 is the observation received at t=5 s.
     boundaries = np.rint(np.array([0, 5, 20, 30]) / DT).astype(int)
@@ -37,23 +40,21 @@ def update_batch(model: PosteriorModel, optimizer: torch.optim.Optimizer, data: 
                  batch: tuple, microbatch: int, cfg: Protocol) -> float:
     keys, frames, noise, flow_times = batch
     device = model.input_mean.device
-    n_envs = len(data.goals)
     model.train()
     optimizer.zero_grad(set_to_none=True)
     batch_loss = torch.zeros((), device=device)
     for start in range(0, len(keys), microbatch):
         sl = slice(start, start + microbatch)
-        env_ids = keys[sl] % n_envs
         stop = int(frames[sl].max()) + 1
-        observations = data.features[keys[sl] // n_envs, env_ids, :stop]
+        observations, goals = data.read_batch(keys[sl], stop)
         history = model.encode(torch.as_tensor(observations, device=device))
         cut = torch.as_tensor(frames[sl], device=device)
-        selected = history[torch.arange(len(env_ids), device=device)[:, None], cut].flatten(0, 1)
-        goal = torch.as_tensor(data.goals[env_ids], dtype=torch.float32, device=device)
+        selected = history[torch.arange(len(goals), device=device)[:, None], cut].flatten(0, 1)
+        goal = torch.as_tensor(goals, dtype=torch.float32, device=device)
         y = goal_coordinate(goal).repeat_interleave(cut.shape[1])
         loss = model.training_loss(selected, y, torch.as_tensor(noise[sl].ravel(), device=device),
                                    torch.as_tensor(flow_times[sl].ravel(), device=device), cfg.sigma_min)
-        weighted = loss * (len(env_ids) / len(keys))
+        weighted = loss * (len(goals) / len(keys))
         weighted.backward()
         batch_loss += weighted.detach()
     if not torch.isfinite(batch_loss):
@@ -103,29 +104,43 @@ def train(run: Path, data: Prepared, name: str, device: torch.device, cfg: Proto
     model = PosteriorModel(name, data.audit["normalizer"]).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
     validation = data.trials("validation")
-    updates, best_epoch, best_crps = 0, 0, float("inf")
+    updates, best_epoch, best_score = 0, 0, float("inf")
+    by_mae = isinstance(cfg, MedianMAEProtocol)
+    extra_columns = ("validation_macro_median_mae_m",) if by_mae else ()
     started = perf_counter()
     with publish_directory(run / "models" / name) as work:
         with (work / "history.csv").open("w", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(("epoch", "total_updates", "training_loss", "validation_macro_crps_m",
-                             "training_seconds", "validation_seconds"))
+                             "training_seconds", "validation_seconds", *extra_columns))
             for epoch in range(1, cfg.epochs + 1):
                 epoch_start = perf_counter()
                 losses = []
-                for batch in epoch_batches(data.ids["train"], len(data.goals), epoch, cfg):
+                for batch in epoch_batches(data.ids["train"], data.paired_env_count, epoch, cfg):
                     losses.append(update_batch(model, optimizer, data, batch, micro, cfg))
                 updates += len(losses)
                 validation_start = perf_counter()
-                crps = validation_crps(model, validation, cfg, micro)
+                crps, mae = validation_scores(model, validation, cfg, micro, data.groups)
+                if not np.isfinite([crps, mae]).all():
+                    raise FloatingPointError("Nonfinite simulation validation score")
                 writer.writerow((epoch, updates, np.mean(losses), crps, validation_start - epoch_start,
-                                 perf_counter() - validation_start))
+                                 perf_counter() - validation_start, *((mae,) if by_mae else ())))
                 stream.flush()
-                print(f"{name} epoch {epoch}, validation CRPS {crps:.5f} m", flush=True)
-                if crps < best_crps:
-                    best_epoch, best_crps = epoch, crps
-                    torch.save(checkpoint(model, data, cfg, epoch, crps), work / "best.pt")
-                if epoch - best_epoch >= cfg.patience:
+                print(f"{name} epoch {epoch}, validation CRPS {crps:.5f} m, median MAE {mae:.5f} m", flush=True)
+                score = mae if by_mae else crps
+                if score < best_score:
+                    best_epoch, best_score, best_crps = epoch, score, crps
+                    weights = checkpoint(model, data, cfg, epoch, crps)
+                    if by_mae:
+                        weights["validation_median_mae_m"] = mae
+                    torch.save(weights, work / "best.pt")
+                early_stop = epoch - best_epoch >= cfg.patience
+                if by_mae and (epoch == cfg.control_epochs or
+                               (epoch < cfg.control_epochs and (early_stop or epoch == cfg.epochs))):
+                    shutil.copyfile(work / "best.pt", work / "best_100.pt")
+                    control = {"best_epoch": best_epoch, "epochs": epoch, "validation_crps_m": best_crps,
+                               "validation_median_mae_m": best_score, "checkpoint_sha256": sha256(work / "best_100.pt")}
+                if early_stop:
                     break
         result = {"model": name, "seed": cfg.seed, "best_epoch": best_epoch, "epochs": epoch,
                   "optimizer_updates": updates, "validation_crps_m": best_crps,
@@ -135,5 +150,8 @@ def train(run: Path, data: Prepared, name: str, device: torch.device, cfg: Proto
                   "loss": "fm_mse" if model.spec.head == "fmpe" else "nll_y",
                   "training_validation_seconds": perf_counter() - started,
                   "checkpoint_sha256": sha256(work / "best.pt"), "history_sha256": sha256(work / "history.csv")}
+        if by_mae:
+            result.update(validation_median_mae_m=best_score, control_100=control,
+                          stopping_reason="patience" if early_stop else "epoch_limit")
         dump_json(work / "training.json", result)
     return result
